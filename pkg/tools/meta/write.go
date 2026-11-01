@@ -1,0 +1,58 @@
+package meta
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"anyagent/pkg/ai"
+	"anyagent/pkg/tools"
+)
+
+type writeTool struct{}
+
+type writeArgs struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+var writeDefinition = ai.Tool{
+	Name:        "write",
+	Description: "Create or overwrite a file with content, creating parent directories as needed.",
+	Parameters: map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"path":    str("File path to write"),
+			"content": str("Full file content"),
+		},
+		"required":             []string{"path", "content"},
+		"additionalProperties": false,
+	},
+}
+
+func (writeTool) Definition() ai.Tool { return writeDefinition }
+
+func (writeTool) Execute(ctx context.Context, args string) (string, error) {
+	var a writeArgs
+	if err := decode(args, &a); err != nil {
+		return "", fmt.Errorf("write: %w", err)
+	}
+	if a.Path == "" {
+		return "", fmt.Errorf("write: path must not be empty")
+	}
+	if info, err := os.Stat(a.Path); err == nil && info.IsDir() {
+		return "", fmt.Errorf("write %s: is a directory", a.Path)
+	}
+	if dir := filepath.Dir(a.Path); dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", fmt.Errorf("write %s: %w", a.Path, err)
+		}
+	}
+	if err := os.WriteFile(a.Path, []byte(a.Content), 0o644); err != nil {
+		return "", fmt.Errorf("write %s: %w", a.Path, err)
+	}
+	return fmt.Sprintf("wrote %d bytes to %s", len(a.Content), a.Path), nil
+}
+
+func init() { tools.Register(writeTool{}) }

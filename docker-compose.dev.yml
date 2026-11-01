@@ -1,0 +1,68 @@
+# Development stack: etcd (per-tenant config, pkg/config) + PostgreSQL +
+# the anyagent HTTP server.
+#
+#   docker compose -f docker-compose.dev.yml up --build
+#
+# Host-facing ports bind to 127.0.0.1 only. Tenant config lives under the
+# etcd prefix /anyagent/config/{tenantID}; API keys/models are still
+# per-session (POST /api/agents body), not in etcd.
+name: anyagent-dev
+
+services:
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.21
+    command:
+      - etcd
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd:2379
+      - --data-dir=/var/lib/etcd
+    ports:
+      - "127.0.0.1:2379:2379"
+    volumes:
+      - etcd-data:/var/lib/etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "--endpoints=http://127.0.0.1:2379", "endpoint", "health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: anyagent
+      POSTGRES_PASSWORD: anyagent
+      POSTGRES_DB: anyagent
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U anyagent -d anyagent"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  anyagent:
+    build: .
+    image: anyagent:dev
+    environment:
+      ANYAGENT_ADDR: ":8080"
+      ANYAGENT_ETCD_ENDPOINTS: etcd:2379
+      ANYAGENT_ETCD_PREFIX: /anyagent/config
+      ANYAGENT_ETCD_INTERVAL: 5s
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      etcd:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/agents"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  etcd-data:
+  postgres-data:
