@@ -35,6 +35,13 @@ All notable changes to this project will be documented in this file.
   - [pkg/tools/approval_test.go](pkg/tools/approval_test.go)：模式 × 分级矩阵、拒绝、`remember`、总线事件与观察者回调、`async` 派发前拦截、ctx 取消、参数校验先于门禁、`SetApprovalMode` 放行与 `CancelApprovals`。
   - [pkg/tools/meta/permission_test.go](pkg/tools/meta/permission_test.go)：内置工具分级；[pkg/web/approval_test.go](pkg/web/approval_test.go)：HTTP + SSE 端到端（提示与批准、拒绝、`ask` 记忆、`async` 门禁、客户端断开、端点校验）。
   - `README.md` HTTP API 章节补充审批模式表、`PATCH` 与审批接口、新增的 SSE 事件。
+- **TUI 工具审批卡片 (`cmd/tui`)**：
+  - 新增 `ANYAGENT_APPROVAL_MODE` 选择会话的审批模式（`yolo` 默认 / `write` / `read_only` / `ask`），由 `createAgent` 随 `approvalMode` 提交，并显示在启动横幅（`approval=<mode>`）。
+  - `sseEvent` 新增 `permission`/`approved`/`remember` 字段；收到 SSE `approval_required` 时 `run` 调用 `askApproval` 打印卡片（工具名、权限分级、`callID`、`json.Indent` 两空格缩进后的参数，非法 JSON 原样回退）并阻塞读取裁决。
+  - 裁决复用主循环的 stdin `*bufio.Scanner`（`kbd`）读取，不另起 `os.Stdin` 读取以免与主循环的缓冲抢数据：`y`/`n` 仅作用于本次调用，`a`/`d` 同时按工具名在会话内记忆（`remember`），行内其余内容作为 `reason` 随拒绝返回给模型；非法输入重新提示。
+  - `resolve` 经 `POST /api/agents/:id/approvals/:callID`（`url.PathEscape(callID)`，非 `200` 视为失败）提交裁决，期间 `/runs` 流保持打开；`approval_resolved` 渲染为 `[approval] <tool> approved|denied [(remembered)]`。
+  - 提交失败或卡片处 stdin 关闭时 `run` 返回错误并断开 `/runs` 流，后端取消运行，工具不会执行。
+  - 新增 [cmd/tui/main_test.go](cmd/tui/main_test.go)：`TestParseVerdict` 解析矩阵；`TestApprovalCard` 以脚本化模型和真实 `pkg/web`/executor 在 `ask` 模式下端到端驱动 `main`（记忆的同意、带原因的拒绝、stdin 关闭放弃），并经代理注入 `baseURL` 补齐 TUI 无 baseURL 参数的空白。
 
 ### Changed
 - **事件总线 (`pkg/bus`)**：新增 `WithBus`/`FromContext` 上下文透传与 `(*Bus).OnClose` 关闭钩子。

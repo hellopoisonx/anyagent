@@ -105,6 +105,7 @@ docker compose -f docker-compose.dev.yml up --build
 | `ANYAGENT_URL` | `http://127.0.0.1:8080` | anyagent 后端服务的访问根地址 |
 | `ANYAGENT_ADAPTER` | `deepseek` | 使用的模型适配器标识（`deepseek` / `openai`） |
 | `ANYAGENT_MODEL` | `deepseek-flash` | 请求的模型名称 |
+| `ANYAGENT_APPROVAL_MODE` | `yolo` | 会话的工具审批模式（`yolo` / `write` / `read_only` / `ask`）；后端挂起工具调用时终端打印审批卡片：`y`/`n` 裁决本次，`a`/`d` 另按工具名记住结论，行内其余文字作为拒绝原因 |
 | `DEEPSEEK_API_KEY` | - | DeepSeek API 密钥 |
 | `OPENAI_API_KEY` | - | OpenAI API 密钥 |
 
