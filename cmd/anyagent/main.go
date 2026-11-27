@@ -28,6 +28,7 @@ import (
 	"anyagent/pkg/bus"
 	"anyagent/pkg/config"
 	"anyagent/pkg/logs"
+	_ "anyagent/pkg/resource/builtin"
 	_ "anyagent/pkg/tools/meta" // register the real meta tools
 	"anyagent/pkg/web"
 )

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"anyagent/pkg/ai"
+	"anyagent/pkg/resource"
 	"anyagent/pkg/tools"
 )
 
@@ -19,11 +20,11 @@ type writeArgs struct {
 
 var writeDefinition = ai.Tool{
 	Name:        "write",
-	Description: "Create or overwrite a file with content, creating parent directories as needed.",
+	Description: "Create or overwrite a file, or deliver content to a writable <type>://<path> resource link (e.g. file://, agent://, time://).",
 	Parameters: map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"path":    str("File path to write"),
+			"path":    str("File path or writable <type>://<path> resource link"),
 			"content": str("Full file content"),
 		},
 		"required":             []string{"path", "content"},
@@ -40,6 +41,13 @@ func (writeTool) Execute(ctx context.Context, args string) (string, error) {
 	}
 	if a.Path == "" {
 		return "", fmt.Errorf("write: path must not be empty")
+	}
+	if resource.IsLink(a.Path) {
+		res, err := resource.Write(ctx, a.Path, a.Content)
+		if err != nil {
+			return "", fmt.Errorf("write %s: %w", a.Path, err)
+		}
+		return res.Content, nil
 	}
 	if info, err := os.Stat(a.Path); err == nil && info.IsDir() {
 		return "", fmt.Errorf("write %s: is a directory", a.Path)

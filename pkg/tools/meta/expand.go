@@ -2,10 +2,13 @@ package meta
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"anyagent/pkg/ai"
+	"anyagent/pkg/resource"
 	"anyagent/pkg/tools"
 )
 
@@ -43,17 +46,46 @@ var expandDefinition = ai.Tool{
 
 func (expandTool) Definition() ai.Tool { return expandDefinition }
 
-func (expandTool) Execute(_ context.Context, args string) (string, error) {
+func (expandTool) Execute(ctx context.Context, args string) (string, error) {
 	var a expandArgs
 	if err := decode(args, &a); err != nil {
 		return "", fmt.Errorf("expand_tool_result: %w", err)
 	}
-	if a.CallID == "" {
+	id := a.CallID
+	if id == "" {
 		return "", fmt.Errorf("expand_tool_result: call_id must not be empty")
 	}
-	full, ok := tools.LoadToolOutput(a.CallID)
-	if !ok {
-		return "", fmt.Errorf("expand_tool_result: no stored output for call_id %q (only truncated tool results are stored)", a.CallID)
+	var full string
+	if resource.IsLink(id) {
+		link, parseErr := resource.Parse(id)
+		if parseErr != nil {
+			return "", fmt.Errorf("expand_tool_result: %w", parseErr)
+		}
+		if link.Type != "manifest" {
+			return "", fmt.Errorf("expand_tool_result: expected manifest:// link, got %q", link.Type)
+		}
+		id = strings.TrimPrefix(link.Path, "/")
+		if id == "" {
+			return "", fmt.Errorf("expand_tool_result: call_id must not be empty")
+		}
+		link.Query = url.Values{}
+		res, resolveErr := resource.ResolveLink(ctx, link)
+		if resolveErr != nil {
+			if errors.Is(resolveErr, resource.ErrNotFound) {
+				return "", fmt.Errorf("expand_tool_result: no stored output for call_id %q (only truncated tool results are stored)", id)
+			}
+			return "", fmt.Errorf("expand_tool_result: %w", resolveErr)
+		}
+		if status, _ := res.Meta["status"].(string); status == tools.ManifestRunning {
+			return res.Content, nil
+		}
+		full = res.Content
+	} else {
+		var ok bool
+		full, ok = tools.LoadToolOutput(id)
+		if !ok {
+			return "", fmt.Errorf("expand_tool_result: no stored output for call_id %q (only truncated tool results are stored)", id)
+		}
 	}
 	if a.Offset < 0 {
 		a.Offset = 0
@@ -74,9 +106,9 @@ func (expandTool) Execute(_ context.Context, args string) (string, error) {
 	}
 	var b strings.Builder
 	if end > a.Offset {
-		fmt.Fprintf(&b, "expand_tool_result %s: bytes %d-%d of %d\n", a.CallID, a.Offset, end-1, len(full))
+		fmt.Fprintf(&b, "expand_tool_result %s: bytes %d-%d of %d\n", id, a.Offset, end-1, len(full))
 	} else {
-		fmt.Fprintf(&b, "expand_tool_result %s: offset %d at end of output (total %d bytes)\n", a.CallID, a.Offset, len(full))
+		fmt.Fprintf(&b, "expand_tool_result %s: offset %d at end of output (total %d bytes)\n", id, a.Offset, len(full))
 	}
 	b.WriteString(full[a.Offset:end])
 	if end < len(full) {

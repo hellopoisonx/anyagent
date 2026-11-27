@@ -67,7 +67,8 @@ func New() *Bus { return &Bus{d: newDispatcher()} }
 // and exit. Idempotent; always returns nil. Publish after Close returns
 // ErrClosed. A Publish blocked on a full queue must complete or its context
 // be cancelled before Close can proceed.
-func (b *Bus) Close() error { return b.d.close() }
+func (b *Bus) Close() error      { return b.d.close() }
+func (b *Bus) OnClose(fn func()) { b.d.addCloseHook(fn) }
 
 // Publish marshals payload (a marshal failure is returned without
 // enqueueing), assigns the next per-bus sequence number and enqueues onto
@@ -126,4 +127,18 @@ func traceFrom(ctx context.Context) string {
 	}
 	v, _ := ctx.Value(traceIDKey{}).(string)
 	return v
+}
+
+type busContextKey struct{}
+
+func WithBus(ctx context.Context, b *Bus) context.Context {
+	return context.WithValue(ctx, busContextKey{}, b)
+}
+
+func FromContext(ctx context.Context) (*Bus, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	b, ok := ctx.Value(busContextKey{}).(*Bus)
+	return b, ok && b != nil
 }

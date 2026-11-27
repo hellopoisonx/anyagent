@@ -37,6 +37,7 @@ import (
 	"anyagent/pkg/ai"
 	"anyagent/pkg/bus"
 	"anyagent/pkg/ctxmgr"
+	"anyagent/pkg/resource"
 	"anyagent/pkg/tools"
 )
 
@@ -273,7 +274,11 @@ func (l *Loop) Run(ctx context.Context, input string, emit func(Event)) error {
 			if err := l.ctx.EmitToolCall(ctx, call.CallID, call.Name, call.Arguments); err != nil {
 				return fmt.Errorf("loop: turn %d: publish tool call: %w", turn, err)
 			}
-			result := l.exec.Run(ctx, call)
+			toolCtx := ctx
+			if l.opts.Workspace != "" {
+				toolCtx = resource.WithWorkspace(ctx, l.opts.Workspace)
+			}
+			result := l.exec.Run(toolCtx, call)
 			l.track.Exec(ctxmgr.ToolResultOp(result))
 			notify(Event{Type: KindToolResult, Turn: turn, CallID: call.CallID, Name: call.Name, Output: result.Output})
 		}

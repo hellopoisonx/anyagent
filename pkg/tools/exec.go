@@ -15,6 +15,7 @@ import (
 	"anyagent/pkg/ai"
 	"anyagent/pkg/bus"
 	"anyagent/pkg/logs"
+	"anyagent/pkg/resource"
 )
 
 // EventCompleted is published when an asynchronous tool invocation
@@ -98,32 +99,51 @@ func (e *Executor) Run(ctx context.Context, call ai.ToolCall) ai.ToolResult {
 	if err != nil {
 		return fail(fmt.Errorf("tools: %s: re-encode arguments: %w", call.Name, err))
 	}
+	toolCtx := resource.WithAgentID(bus.WithBus(ctx, e.b), e.agentID)
 	if !async {
-		out, err := ent.tool.Execute(ctx, string(toolArgs))
+		out, err := ent.tool.Execute(toolCtx, string(toolArgs))
 		if err != nil {
 			return fail(err)
 		}
 		return ai.ToolResult{CallID: call.CallID, Output: truncateOutput(call.CallID, call.Name, out)}
 	}
 	id := newInvocationID()
-	go e.run(id, call, ent.tool, string(toolArgs))
+	StoreManifest(Manifest{
+		ID:           id,
+		CallID:       call.CallID,
+		InvocationID: id,
+		Tool:         call.Name,
+		Status:       ManifestRunning,
+	})
+	go e.run(id, call, ent.tool, string(toolArgs), ctx)
 	return ai.ToolResult{
 		CallID: call.CallID,
 		Output: AsyncPlaceholderOutput(id),
 	}
 }
 
-// run executes one asynchronous invocation and publishes its outcome.
-// The tool run is detached: the publisher's context only ever bounded
-// the placeholder reply, so the background run uses a fresh context.
-func (e *Executor) run(invocationID string, call ai.ToolCall, t Tool, args string) {
-	out, err := t.Execute(context.Background(), args)
+func (e *Executor) run(invocationID string, call ai.ToolCall, t Tool, args string, parentCtx context.Context) {
+	bgCtx := resource.WithAgentID(bus.WithBus(context.WithoutCancel(parentCtx), e.b), e.agentID)
+	out, err := t.Execute(bgCtx, args)
 	c := Completed{InvocationID: invocationID, CallID: call.CallID, Name: call.Name, Output: out}
+	status := ManifestCompleted
 	if err != nil {
 		c.Failed = true
 		c.Output = err.Error()
+		status = ManifestFailed
 	}
-	c.Output = truncateOutput(call.CallID, call.Name, c.Output)
+	rawOut := c.Output
+	StoreManifest(Manifest{
+		ID:           invocationID,
+		CallID:       call.CallID,
+		InvocationID: invocationID,
+		Tool:         call.Name,
+		Status:       status,
+		TotalBytes:   len(rawOut),
+		Truncated:    len(rawOut) > OutputViewLimit,
+		Output:       rawOut,
+	})
+	c.Output = truncateOutput(call.CallID, call.Name, rawOut)
 	if _, err := bus.Publish(e.b, context.Background(), EventCompleted, e.agentID, c); err != nil {
 		logs.Error("tools: completion event not published",
 			zap.String("agent", e.agentID), zap.String("invocation", invocationID), zap.Error(err))

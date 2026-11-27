@@ -3,63 +3,92 @@ package tools
 import (
 	"fmt"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"anyagent/pkg/agent/prompts"
 )
 
-// Output view limits: a tool result above the view limit is replaced by a
-// truncation stub (see dynamic/truncate_stub.md) whose head preview and
-// stored full output let the model page through it with the
-// expand_tool_result tool. The stub itself stays far below the limit.
 const (
-	OutputViewLimit = 8192 // bytes of tool output shown to the model
-	OutputHeadBytes = 400  // preview bytes carried in the stub
+	OutputViewLimit = 8192
+	OutputHeadBytes = 400
 )
 
-// maxStoredOutputs bounds the truncation store: oldest entries evict FIFO
-// once the cap is hit. One stored output can reach the per-tool output caps
-// (64 KiB bash, 256 KiB read), so the cap keeps the worst case bounded.
 const maxStoredOutputs = 512
 
-// storedOutput is one full tool output kept for expand_tool_result, keyed
-// by the model's tool_call ID. Call IDs are provider-generated per session;
-// two concurrent agents reusing one call ID is not guarded against — the
-// newer output wins.
-type storedOutput struct {
-	output string
+const (
+	ManifestRunning   = "running"
+	ManifestCompleted = "completed"
+	ManifestFailed    = "failed"
+)
+
+type Manifest struct {
+	ID           string    `json:"id"`
+	CallID       string    `json:"callID,omitempty"`
+	InvocationID string    `json:"invocationID,omitempty"`
+	Tool         string    `json:"tool,omitempty"`
+	Status       string    `json:"status"`
+	TotalBytes   int       `json:"totalBytes"`
+	Truncated    bool      `json:"truncated"`
+	Output       string    `json:"output,omitempty"`
+	UpdatedAt    time.Time `json:"updatedAt"`
 }
 
 var (
 	resultsMu    sync.Mutex
-	results      = map[string]storedOutput{}
-	resultsOrder []string // FIFO eviction order
+	manifests    = map[string]Manifest{}
+	resultsOrder []string
 )
 
-// StoreToolOutput keeps the full text of one truncated tool result so the
-// model can page through it via expand_tool_result.
+func StoreManifest(m Manifest) {
+	if m.ID == "" {
+		return
+	}
+	if m.UpdatedAt.IsZero() {
+		m.UpdatedAt = time.Now().UTC()
+	}
+	if m.TotalBytes == 0 && m.Output != "" {
+		m.TotalBytes = len(m.Output)
+	}
+	resultsMu.Lock()
+	defer resultsMu.Unlock()
+	if _, dup := manifests[m.ID]; !dup {
+		resultsOrder = append(resultsOrder, m.ID)
+		for len(resultsOrder) > maxStoredOutputs {
+			delete(manifests, resultsOrder[0])
+			resultsOrder = resultsOrder[1:]
+		}
+	}
+	manifests[m.ID] = m
+}
+
+func LoadManifest(id string) (Manifest, bool) {
+	resultsMu.Lock()
+	defer resultsMu.Unlock()
+	m, ok := manifests[id]
+	return m, ok
+}
+
 func StoreToolOutput(callID, output string) {
 	if callID == "" || output == "" {
 		return
 	}
-	resultsMu.Lock()
-	defer resultsMu.Unlock()
-	if _, dup := results[callID]; !dup {
-		resultsOrder = append(resultsOrder, callID)
-		for len(resultsOrder) > maxStoredOutputs {
-			delete(results, resultsOrder[0])
-			resultsOrder = resultsOrder[1:]
-		}
-	}
-	results[callID] = storedOutput{output: output}
+	StoreManifest(Manifest{
+		ID:         callID,
+		CallID:     callID,
+		Status:     ManifestCompleted,
+		TotalBytes: len(output),
+		Truncated:  true,
+		Output:     output,
+	})
 }
 
-// LoadToolOutput returns the full output stored for callID.
 func LoadToolOutput(callID string) (string, bool) {
-	resultsMu.Lock()
-	defer resultsMu.Unlock()
-	e, ok := results[callID]
-	return e.output, ok
+	m, ok := LoadManifest(callID)
+	if !ok || m.Output == "" {
+		return "", false
+	}
+	return m.Output, true
 }
 
 // truncateOutput shapes one tool output for the model: outputs within the
@@ -71,7 +100,15 @@ func truncateOutput(callID, toolName, out string) string {
 	if len(out) <= OutputViewLimit {
 		return out
 	}
-	StoreToolOutput(callID, out)
+	StoreManifest(Manifest{
+		ID:         callID,
+		CallID:     callID,
+		Tool:       toolName,
+		Status:     ManifestCompleted,
+		TotalBytes: len(out),
+		Truncated:  true,
+		Output:     out,
+	})
 	head := outputHead(out)
 	stub, err := prompts.Dynamic("truncate_stub", map[string]any{
 		"Total":   len(out),

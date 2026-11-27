@@ -34,7 +34,8 @@ type dispatcher struct {
 	subMu sync.RWMutex // guards subs
 	subs  []*subscription
 
-	wg sync.WaitGroup // queue workers
+	wg      sync.WaitGroup // queue workers
+	onClose []func()
 }
 
 func newDispatcher() *dispatcher {
@@ -87,9 +88,29 @@ func (d *dispatcher) close() error {
 	for _, q := range d.queues {
 		close(q.ch)
 	}
+	hooks := d.onClose
+	d.onClose = nil
 	d.mu.Unlock()
 	d.wg.Wait()
+	for _, fn := range hooks {
+		fn()
+	}
 	return nil
+}
+
+func (d *dispatcher) addCloseHook(fn func()) {
+	if fn == nil {
+		return
+	}
+	d.mu.Lock()
+	closed := d.closed
+	if !closed {
+		d.onClose = append(d.onClose, fn)
+	}
+	d.mu.Unlock()
+	if closed {
+		fn()
+	}
 }
 
 func (d *dispatcher) worker(q *queue) {

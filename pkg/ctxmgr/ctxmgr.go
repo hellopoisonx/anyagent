@@ -21,6 +21,7 @@ import (
 	"anyagent/pkg/ai"
 	"anyagent/pkg/bus"
 	"anyagent/pkg/logs"
+	"anyagent/pkg/resource/builtin"
 	"anyagent/pkg/tools"
 
 	"go.uber.org/zap"
@@ -61,7 +62,7 @@ type Track struct {
 	// result ahead of the turn's closing assistant message where no later
 	// assemble replays it. They enter the chain once a turn closes
 	// (Exec → flushPending).
-	pending []tools.Completed
+	pending []pendingNotification
 
 	// open holds invocation IDs of async placeholders folded into the
 	// chain whose completion has not been folded yet — either still
@@ -74,6 +75,11 @@ type Track struct {
 
 	pmu       sync.RWMutex
 	producers map[string]func(prev *Checkpoint) ai.Input // named inject producers (see RegisterProducer)
+}
+
+type pendingNotification struct {
+	op           Op
+	invocationID string
 }
 
 // NewTrack creates an empty track bound to agentID on the tenant bus b and
@@ -98,6 +104,8 @@ func NewTrack(b *bus.Bus, agentID string) *Track {
 	bus.Subscribe(b, string(agent.EventInstructions), t.onInstructions)
 	bus.Subscribe(b, string(agent.EventSkills), t.onSkills)
 	bus.Subscribe(b, string(tools.EventCompleted), t.onToolCompleted)
+	bus.Subscribe(b, string(builtin.EventAgentMessage), t.onAgentMessage)
+	bus.Subscribe(b, string(builtin.EventTimeDelivered), t.onTimeDelivered)
 	bus.Subscribe(b, string(EventSystem), t.onSystemCommand)
 	bus.Subscribe(b, string(EventCompress), t.onCompressCommand)
 	bus.Subscribe(b, string(EventInject), t.onInjectCommand)
@@ -146,8 +154,8 @@ func (t *Track) flushPending() {
 	if len(t.pending) == 0 || !turnClosed(t.tip) {
 		return
 	}
-	for _, c := range t.pending {
-		t.execLocked(toolResultOp(c))
+	for _, item := range t.pending {
+		t.execLocked(item.op)
 	}
 	t.pending = nil
 }
@@ -160,7 +168,7 @@ func turnClosed(tip *Checkpoint) bool {
 		return true
 	}
 	m, ok := tip.Payload.(ai.Message)
-	return ok && m.Role == ai.RoleAssistant
+	return ok && (m.Role == ai.RoleAssistant || m.Role == ai.RoleNotification)
 }
 
 // onUserInput executes a user op per user-input event from the bound agent.
@@ -217,12 +225,39 @@ func (t *Track) onToolCompleted(_ context.Context, e bus.Event[tools.Completed])
 	// The completion is now chain state (or will be once flushed), so the
 	// invocation is no longer awaiting its outcome.
 	t.removeOpen(e.Payload.InvocationID)
-	if turnClosed(t.tip) {
-		t.execLocked(toolResultOp(e.Payload))
+	t.enqueueNotificationLocked(pendingNotification{
+		op:           toolResultOp(e.Payload),
+		invocationID: e.Payload.InvocationID,
+	})
+	return nil
+}
+
+func (t *Track) onAgentMessage(_ context.Context, e bus.Event[builtin.AgentMessage]) error {
+	if e.AgentID != t.id {
 		return nil
 	}
-	t.pending = append(t.pending, e.Payload)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.enqueueNotificationLocked(pendingNotification{op: notificationOp(e.Payload.Message())})
 	return nil
+}
+
+func (t *Track) onTimeDelivered(_ context.Context, e bus.Event[builtin.TimeDelivered]) error {
+	if e.AgentID != t.id {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.enqueueNotificationLocked(pendingNotification{op: notificationOp(e.Payload.Message())})
+	return nil
+}
+
+func (t *Track) enqueueNotificationLocked(item pendingNotification) {
+	if turnClosed(t.tip) {
+		t.execLocked(item.op)
+		return
+	}
+	t.pending = append(t.pending, item)
 }
 
 // removeOpen drops the invocation ID from the open-placeholder set. Must
@@ -305,8 +340,10 @@ func (t *Track) PendingCallIDs() []string {
 	defer t.mu.RUnlock()
 	ids := make([]string, 0, len(t.open)+len(t.pending))
 	ids = append(ids, t.open...)
-	for _, c := range t.pending {
-		ids = append(ids, c.InvocationID)
+	for _, item := range t.pending {
+		if item.invocationID != "" {
+			ids = append(ids, item.invocationID)
+		}
 	}
 	return ids
 }
