@@ -15,6 +15,9 @@ All notable changes to this project will be documented in this file.
   - `agent://`（`agent.go`）：通过 `bus.FromContext` 发布 `agent.message`（`EventAgentMessage`）并维护按总线隔离的进程内信箱，随 `bus.OnClose` 自动清理。
   - `time://`（`time.go`）：支持 `+<duration>` 与 RFC3339 定时投递、`time://delivery/<id>` 状态查询；按总线管理 `Scheduler` 并经 `bus.OnClose` 自动停止定时器，到时写入目标可写资源或发布 `time.delivered`（`EventTimeDelivered`）。
 - **测试覆盖**：新增 [pkg/resource/resource_test.go](pkg/resource/resource_test.go) 与 [pkg/resource/builtin/builtin_test.go](pkg/resource/builtin/builtin_test.go)。
+- **资源系统提示模板 (`pkg/agent/prompts`)**：
+  - 新增 `system/resource.md`（通过 `prompts.System("resource")` 加载），规范 `<type>://<path>` 资源链接语法、`read`/`write`/`expand_tool_result` 路由规则及 `file://`、`manifest://`、`agent://`、`time://` 内置 scheme 用法。
+  - 在 `prompts_test.go` 新增 `TestSystem_Resource` 渲染测试。
 
 ### Changed
 - **事件总线 (`pkg/bus`)**：新增 `WithBus`/`FromContext` 上下文透传与 `(*Bus).OnClose` 关闭钩子。

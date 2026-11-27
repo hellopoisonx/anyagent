@@ -222,3 +222,15 @@ func TestBaseAndProject(t *testing.T) {
 		}
 	}
 }
+
+func TestSystem_Resource(t *testing.T) {
+	got, err := System("resource")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"file://", "manifest://", "agent://", "time://"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("System(\"resource\") missing %q", want)
+		}
+	}
+}
