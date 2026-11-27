@@ -36,7 +36,8 @@ var editDefinition = ai.Tool{
 	},
 }
 
-func (editTool) Definition() ai.Tool { return editDefinition }
+func (editTool) Definition() ai.Tool          { return editDefinition }
+func (editTool) Permission() tools.Permission { return tools.PermWrite }
 
 func (editTool) Execute(ctx context.Context, args string) (string, error) {
 	var a editArgs

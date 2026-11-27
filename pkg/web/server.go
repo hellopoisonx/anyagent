@@ -3,13 +3,16 @@
 //
 // Endpoints:
 //
-//	POST   /api/agents             create a session (loop.Options from JSON)
-//	GET    /api/agents             list sessions
-//	GET    /api/agents/:id         session detail (budget, audit size, config)
-//	DELETE /api/agents/:id         remove the session; closes the tenant bus
-//	                               when it hosts no other session
-//	POST   /api/agents/:id/runs    {"input": …} → text/event-stream, one event
-//	                               per loop.Event, ending with "done" or "error"
+//	POST   /api/agents                      create a session (loop.Options from JSON)
+//	GET    /api/agents                      list sessions
+//	GET    /api/agents/:id                  session detail (budget, audit size, approvals, config)
+//	PATCH  /api/agents/:id                  update mutable session settings (approvalMode)
+//	DELETE /api/agents/:id                  remove the session; closes the tenant bus
+//	                                        when it hosts no other session
+//	POST   /api/agents/:id/runs             {"input": …} → text/event-stream, one event
+//	                                        per loop.Event, ending with "done" or "error"
+//	GET    /api/agents/:id/approvals        list pending tool approval requests
+//	POST   /api/agents/:id/approvals/:callID approve or deny a pending tool call
 //
 // Adapters and meta tools register via blank imports in the binary's main
 // package (see pkg/loop). One cycle runs at a time per session; a second
@@ -19,6 +22,7 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -28,6 +32,7 @@ import (
 	"anyagent/pkg/ai"
 	"anyagent/pkg/bus"
 	"anyagent/pkg/loop"
+	"anyagent/pkg/tools"
 )
 
 // Server is the gin HTTP surface over a set of agent sessions. Create with
@@ -76,23 +81,27 @@ func (s *Server) registerRoutes() {
 	api.POST("/agents", s.createAgent)
 	api.GET("/agents", s.listAgents)
 	api.GET("/agents/:id", s.getAgent)
+	api.PATCH("/agents/:id", s.updateAgent)
 	api.DELETE("/agents/:id", s.deleteAgent)
 	api.POST("/agents/:id/runs", s.runAgent)
+	api.GET("/agents/:id/approvals", s.listApprovals)
+	api.POST("/agents/:id/approvals/:callID", s.resolveApproval)
 }
 
 // createAgentBody mirrors loop.Options for the wire; omits runtime-only
 // defaults the server fills in.
 type createAgentBody struct {
-	TenantID  string `json:"tenantID"`
-	Adapter   string `json:"adapter"`
-	Model     string `json:"model"`
-	APIKey    string `json:"apiKey"`
-	BaseURL   string `json:"baseURL"`
-	Effort    string `json:"effort"`
-	Role      string `json:"role"`
-	Style     string `json:"style"`
-	Workspace string `json:"workspace"`
-	MaxTurns  int    `json:"maxTurns"`
+	TenantID     string `json:"tenantID"`
+	Adapter      string `json:"adapter"`
+	Model        string `json:"model"`
+	APIKey       string `json:"apiKey"`
+	BaseURL      string `json:"baseURL"`
+	Effort       string `json:"effort"`
+	Role         string `json:"role"`
+	Style        string `json:"style"`
+	Workspace    string `json:"workspace"`
+	MaxTurns     int    `json:"maxTurns"`
+	ApprovalMode string `json:"approvalMode"`
 }
 
 func (s *Server) createAgent(c *gin.Context) {
@@ -102,16 +111,17 @@ func (s *Server) createAgent(c *gin.Context) {
 		return
 	}
 	opts := loop.Options{
-		TenantID:  body.TenantID,
-		Adapter:   ai.AdapterID(body.Adapter),
-		Model:     body.Model,
-		APIKey:    body.APIKey,
-		BaseURL:   body.BaseURL,
-		Effort:    ai.Effort(body.Effort),
-		Role:      body.Role,
-		Style:     body.Style,
-		Workspace: body.Workspace,
-		MaxTurns:  body.MaxTurns,
+		TenantID:     body.TenantID,
+		Adapter:      ai.AdapterID(body.Adapter),
+		Model:        body.Model,
+		APIKey:       body.APIKey,
+		BaseURL:      body.BaseURL,
+		Effort:       ai.Effort(body.Effort),
+		Role:         body.Role,
+		Style:        body.Style,
+		Workspace:    body.Workspace,
+		MaxTurns:     body.MaxTurns,
+		ApprovalMode: tools.ApprovalMode(body.ApprovalMode),
 	}
 	if opts.TenantID == "" {
 		opts.TenantID = "default"
@@ -125,7 +135,7 @@ func (s *Server) createAgent(c *gin.Context) {
 	s.mu.Lock()
 	s.sessions[l.ID()] = sess
 	s.mu.Unlock()
-	c.JSON(http.StatusCreated, gin.H{"id": l.ID(), "tenantID": sess.tenant})
+	c.JSON(http.StatusCreated, gin.H{"id": l.ID(), "tenantID": sess.tenant, "approvalMode": l.ApprovalMode()})
 }
 
 func (s *Server) listAgents(c *gin.Context) {
@@ -146,16 +156,43 @@ func (s *Server) getAgent(c *gin.Context) {
 	}
 	ctx := sess.loop.Context()
 	c.JSON(http.StatusOK, gin.H{
-		"id": sess.loop.ID(),
-		"tenantID": sess.tenant,
-		"adapter":  sess.opts.Adapter,
-		"model":    sess.opts.Model,
-		"maxTurns": sess.loop.MaxTurns(),
-		"budget":   ctx.Budget,
-		"createdAt": ctx.CreatedAt,
-		"updatedAt": ctx.UpdatedAt,
-		"auditEntries": len(ctx.Audit()),
+		"id":               sess.loop.ID(),
+		"tenantID":         sess.tenant,
+		"adapter":          sess.opts.Adapter,
+		"model":            sess.opts.Model,
+		"maxTurns":         sess.loop.MaxTurns(),
+		"approvalMode":     sess.loop.ApprovalMode(),
+		"pendingApprovals": sess.loop.PendingApprovals(),
+		"rememberedTools":  sess.loop.RememberedTools(),
+		"budget":           ctx.Budget,
+		"createdAt":        ctx.CreatedAt,
+		"updatedAt":        ctx.UpdatedAt,
+		"auditEntries":     len(ctx.Audit()),
 	})
+}
+
+func (s *Server) updateAgent(c *gin.Context) {
+	sess, ok := s.sessionByID(c.Param("id"))
+	if !ok {
+		jsonError(c, http.StatusNotFound, "unknown agent "+c.Param("id"))
+		return
+	}
+	var body struct {
+		ApprovalMode *string `json:"approvalMode"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		jsonError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.ApprovalMode == nil || *body.ApprovalMode == "" {
+		jsonError(c, http.StatusBadRequest, "approvalMode must be non-empty")
+		return
+	}
+	if err := sess.loop.SetApprovalMode(tools.ApprovalMode(*body.ApprovalMode)); err != nil {
+		jsonError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"id": sess.loop.ID(), "approvalMode": sess.loop.ApprovalMode()})
 }
 
 func (s *Server) deleteAgent(c *gin.Context) {
@@ -176,6 +213,7 @@ func (s *Server) deleteAgent(c *gin.Context) {
 		}
 	}
 	s.mu.Unlock()
+	sess.loop.CancelApprovals("agent session deleted")
 	// The tenant bus dies only with its last session; closing it earlier
 	// would kill the tracks and executors of the surviving sessions.
 	if remaining == 0 {
@@ -233,6 +271,50 @@ func (s *Server) runAgent(c *gin.Context) {
 	}
 }
 
+func (s *Server) listApprovals(c *gin.Context) {
+	sess, ok := s.sessionByID(c.Param("id"))
+	if !ok {
+		jsonError(c, http.StatusNotFound, "unknown agent "+c.Param("id"))
+		return
+	}
+	c.JSON(http.StatusOK, sess.loop.PendingApprovals())
+}
+
+func (s *Server) resolveApproval(c *gin.Context) {
+	sess, ok := s.sessionByID(c.Param("id"))
+	if !ok {
+		jsonError(c, http.StatusNotFound, "unknown agent "+c.Param("id"))
+		return
+	}
+	var body struct {
+		Approved *bool  `json:"approved"`
+		Remember bool   `json:"remember"`
+		Reason   string `json:"reason"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		jsonError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.Approved == nil {
+		jsonError(c, http.StatusBadRequest, "approved is required")
+		return
+	}
+	res, err := sess.loop.ResolveApproval(c.Param("callID"), tools.ApprovalDecision{
+		Approved: *body.Approved,
+		Remember: body.Remember,
+		Reason:   body.Reason,
+	})
+	if err != nil {
+		if errors.Is(err, tools.ErrApprovalNotFound) {
+			jsonError(c, http.StatusNotFound, err.Error())
+			return
+		}
+		jsonError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
 func (s *Server) sessionByID(id string) (*session, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -244,6 +326,7 @@ func agentSummary(sess *session) gin.H {
 	return gin.H{
 		"id": sess.loop.ID(), "tenantID": sess.tenant,
 		"adapter": sess.opts.Adapter, "model": sess.opts.Model,
+		"approvalMode": sess.loop.ApprovalMode(),
 	}
 }
 

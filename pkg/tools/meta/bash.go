@@ -40,7 +40,8 @@ var bashDefinition = ai.Tool{
 	},
 }
 
-func (bashTool) Definition() ai.Tool { return bashDefinition }
+func (bashTool) Definition() ai.Tool          { return bashDefinition }
+func (bashTool) Permission() tools.Permission { return tools.PermExec }
 
 func (bashTool) Execute(ctx context.Context, args string) (string, error) {
 	var a bashArgs

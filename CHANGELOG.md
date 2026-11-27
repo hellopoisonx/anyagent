@@ -18,6 +18,23 @@ All notable changes to this project will be documented in this file.
 - **资源系统提示模板 (`pkg/agent/prompts`)**：
   - 新增 `system/resource.md`（通过 `prompts.System("resource")` 加载），规范 `<type>://<path>` 资源链接语法、`read`/`write`/`expand_tool_result` 路由规则及 `file://`、`manifest://`、`agent://`、`time://` 内置 scheme 用法。
   - 在 `prompts_test.go` 新增 `TestSystem_Resource` 渲染测试。
+- **工具权限分级与审批门禁 (`pkg/tools`)**：
+  - 新增 `Permission` 分级（`approval.go`）：工具通过可选的 `Permissioner` 接口声明 `read`/`write`/`exec`，未声明者按 `exec` 处理，`Register` 对非法分级 panic；`PermissionOf` 查询已注册工具的分级。内置工具中 `read`/`glob`/`grep`/`expand_tool_result` 为 `read`，`write`/`edit` 为 `write`，`bash` 为 `exec`。
+  - 新增 `ApprovalMode`：`yolo` 放行全部工具，`write` 放行 `read`/`write`，`read_only` 仅放行 `read`，`ask` 全部审批。`ParseApprovalMode` 归一化别名（`read only`/`read-only`/`readonly`），未知值返回 `ErrInvalidApprovalMode`；空值即 `yolo`，既有调用方行为不变。
+  - `Executor.Run` 在参数校验之后、同步执行与 `async` 后台派发之前调用 `awaitApproval`：超出当前模式放行范围的调用以 `ApprovalRequest`（`callID`/`name`/`arguments`/`permission`/`createdAt`）登记为挂起并阻塞，`async` 占位结果只在审批通过后返回。
+  - `ResolveApproval` 裁决挂起调用，未知或已裁决的 `callID` 返回 `ErrApprovalNotFound`；拒绝时返回 `error:` 工具结果并携带 `reason`，执行循环继续。`remember: true` 按工具名在会话内记忆结论（`RememberedTools`）：记住的同意使后续同工具调用不再询问，记住的拒绝则直接拦截。
+  - `SetApprovalMode` 运行时切换模式，新模式可自动放行的挂起调用立即放行；`CancelApprovals` 拒绝并解除全部挂起调用；等待方 ctx 取消时挂起请求被丢弃（发布拒绝的 `approval_resolved`），迟到的裁决返回 `ErrApprovalNotFound`。
+  - 发布总线事件 `tools.approval_requested`（`ApprovalRequest`）与 `tools.approval_resolved`（`ApprovalResolution`）供观测；`WithApprovalObserver`/`ApprovalObserver` 在等待方协程上同步回调 `OnRequested`/`OnResolved`。
+- **执行循环 (`pkg/loop`)**：
+  - 新增 `Options.ApprovalMode`（`loop.New` 归一化并校验）与 `Loop` 的 `ApprovalMode`/`SetApprovalMode`/`PendingApprovals`/`RememberedTools`/`ResolveApproval`/`CancelApprovals`。
+  - `loop.Run` 通过 `tools.WithApprovalObserver` 把审批生命周期转发为 SSE 事件 `approval_required`（`callID`/`name`/`arguments`/`permission`）与 `approval_resolved`（`callID`/`name`/`approved`/`remember`）。
+- **审批 Web API (`pkg/web`)**：
+  - `POST /api/agents` 新增可选 `approvalMode`（接受别名，非法值返回 `400`）；创建响应、会话列表与详情均返回 `approvalMode`，详情另返回 `pendingApprovals` 与 `rememberedTools`。
+  - 新增 `PATCH /api/agents/:id`（`{"approvalMode": …}`，运行时切换）、`GET /api/agents/:id/approvals`（挂起列表，无挂起时为 `[]`）与 `POST /api/agents/:id/approvals/:callID`（`{"approved", "remember", "reason"}`；缺少 `approved` 返回 `400`，`callID` 未知或已裁决返回 `404`）。审批接口不占用会话的单运行槽位，可在 `/runs` 流式响应进行期间调用。
+- **测试与文档**：
+  - [pkg/tools/approval_test.go](pkg/tools/approval_test.go)：模式 × 分级矩阵、拒绝、`remember`、总线事件与观察者回调、`async` 派发前拦截、ctx 取消、参数校验先于门禁、`SetApprovalMode` 放行与 `CancelApprovals`。
+  - [pkg/tools/meta/permission_test.go](pkg/tools/meta/permission_test.go)：内置工具分级；[pkg/web/approval_test.go](pkg/web/approval_test.go)：HTTP + SSE 端到端（提示与批准、拒绝、`ask` 记忆、`async` 门禁、客户端断开、端点校验）。
+  - `README.md` HTTP API 章节补充审批模式表、`PATCH` 与审批接口、新增的 SSE 事件。
 
 ### Changed
 - **事件总线 (`pkg/bus`)**：新增 `WithBus`/`FromContext` 上下文透传与 `(*Bus).OnClose` 关闭钩子。
@@ -28,3 +45,4 @@ All notable changes to this project will be documented in this file.
   - `loop` 调用工具前注入 `resource.WithWorkspace`。
   - `ctxmgr.Track` 订阅 `agent.message` 与 `time.delivered`，并通过 `turnClosed`（兼容 `RoleAssistant` 与 `RoleNotification`）有序折叠到达消息。
   - `cmd/anyagent/main.go` 显式引入 `_ "anyagent/pkg/resource/builtin"` 触发内置提供方注册。
+- **会话注销 (`pkg/web`)**：`DELETE /api/agents/:id` 在关闭租户总线前调用 `loop.CancelApprovals`，拒绝挂起审批并解除其对运行循环的阻塞。

@@ -44,7 +44,8 @@ var expandDefinition = ai.Tool{
 	},
 }
 
-func (expandTool) Definition() ai.Tool { return expandDefinition }
+func (expandTool) Definition() ai.Tool          { return expandDefinition }
+func (expandTool) Permission() tools.Permission { return tools.PermRead }
 
 func (expandTool) Execute(ctx context.Context, args string) (string, error) {
 	var a expandArgs

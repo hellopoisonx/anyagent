@@ -126,14 +126,17 @@ docker compose -f docker-compose.dev.yml up --build
     "role": "software-engineer",
     "style": "concise",
     "workspace": "/path/to/project",
-    "maxTurns": 8
+    "maxTurns": 8,
+    "approvalMode": "yolo"
   }
   ```
+  `approvalMode` 可选，默认 `yolo`；取值与语义见[工具审批模式](#工具审批模式)。
 - **响应**（`201 Created`）：
   ```json
   {
     "id": "agt-3b98c7619a824def",
-    "tenantID": "default"
+    "tenantID": "default",
+    "approvalMode": "yolo"
   }
   ```
 
@@ -146,20 +149,26 @@ docker compose -f docker-compose.dev.yml up --build
       "id": "agt-3b98c7619a824def",
       "tenantID": "default",
       "adapter": "deepseek",
-      "model": "deepseek-flash"
+      "model": "deepseek-flash",
+      "approvalMode": "yolo"
     }
   ]
   ```
 
 ### 3. 获取单个会话状态
 - **路径**：`GET /api/agents/:id`
-- **响应**（`200 OK`）：包含会话配置、Token 消耗预算、创建时间与审计条目数。
+- **响应**（`200 OK`）：包含会话配置、Token 消耗预算、创建时间与审计条目数，以及审批状态：`approvalMode`（当前审批模式）、`pendingApprovals`（等待审批的工具调用）、`rememberedTools`（已记忆的工具审批结论）。
 
-### 4. 注销会话
+### 4. 更新审批模式
+- **路径**：`PATCH /api/agents/:id`
+- **请求体**（JSON）：`{"approvalMode": "ask"}`
+- **响应**（`200 OK`）：`{"id": "agt-…", "approvalMode": "ask"}`；未知模式返回 `400 Bad Request`。切换后，新模式下可自动放行的挂起调用会立即放行。
+
+### 5. 注销会话
 - **路径**：`DELETE /api/agents/:id`
-- **响应**：`204 No Content`。如果该租户下无其它活跃会话，将同步释放对应的事件总线资源。
+- **响应**：`204 No Content`。挂起的工具审批会被拒绝并解除阻塞；如果该租户下无其它活跃会话，将同步释放对应的事件总线资源。
 
-### 5. 执行会话并获取流式响应
+### 6. 执行会话并获取流式响应
 - **路径**：`POST /api/agents/:id/runs`
 - **说明**：同一会话同一时刻仅允许运行一个执行周期，并发调用将返回 `409 Conflict`。客户端断开连接会触发上下文取消。
 - **请求体**（JSON）：
@@ -173,9 +182,39 @@ docker compose -f docker-compose.dev.yml up --build
   - `reasoning`：模型的思考过程增量内容。
   - `text`：助手输出的正文文本增量内容。
   - `tool_call`：模型发起工具调用（包含 `callID`, `name`, `arguments`）。
+  - `approval_required`：工具调用因审批模式暂停，等待裁决（包含 `callID`, `name`, `arguments`, `permission`）。
+  - `approval_resolved`：挂起的审批已有结论（包含 `callID`, `name`, `approved`, `remember`）。
   - `tool_result`：工具执行完成的回传结果。
   - `done`：整个执行周期结束，包含最终汇总文本。
   - `error`：周期异常终止，包含错误原因。
+
+### 7. 工具审批
+- **查询挂起审批**：`GET /api/agents/:id/approvals`
+  - **响应**（`200 OK`）：等待审批的工具调用数组（`callID`, `name`, `arguments`, `permission`, `createdAt`），无挂起时为 `[]`。
+- **裁决挂起审批**：`POST /api/agents/:id/approvals/:callID`
+  - **请求体**（JSON）：
+    ```json
+    {
+      "approved": true,
+      "remember": true,
+      "reason": "拒绝时回传给模型的说明（可选）"
+    }
+    ```
+  - `approved` 必填；`remember: true` 将结论按工具名记入会话，后续同工具调用不再询问；拒绝时工具不执行，`reason` 随错误结果回传模型，执行循环继续。
+  - **响应**（`200 OK`）：裁决结果对象；`callID` 不存在或已裁决返回 `404 Not Found`，缺少 `approved` 返回 `400 Bad Request`。
+  - 该接口不占用会话运行锁，可在 `/runs` 流式响应进行期间调用。
+
+### 工具审批模式
+
+| 模式 | 自动放行 | 需要审批 |
+| :--- | :--- | :--- |
+| `yolo`（默认） | 全部工具 | 无 |
+| `write` | 只读工具与 `write`/`edit` | `bash` 及自定义工具 |
+| `read_only`（别名 `read only`、`read-only`、`readonly`） | 只读工具 | `write`/`edit`、`bash` 及自定义工具 |
+| `ask` | 无 | 全部工具 |
+
+- 只读工具：`read`、`glob`、`grep`、`expand_tool_result`；未声明权限的自定义工具按 `exec` 处理。
+- 审批门禁位于参数校验之后、工具执行（含 `async: true` 后台派发）之前；被拒绝的调用以 `error:` 工具结果回传模型。
 
 ## 项目结构
 

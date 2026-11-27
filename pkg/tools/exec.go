@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -58,6 +59,11 @@ func (c Completed) Message() ai.Message {
 type Executor struct {
 	b       *bus.Bus
 	agentID string
+
+	mu         sync.Mutex
+	mode       ApprovalMode
+	pending    map[string]*pendingApproval
+	remembered map[string]bool
 }
 
 // NewExecutor creates an executor publishing completion events for
@@ -67,7 +73,13 @@ func NewExecutor(b *bus.Bus, agentID string) *Executor {
 	if b == nil || agentID == "" {
 		panic("tools: NewExecutor: bus must be non-nil and agentID non-empty")
 	}
-	return &Executor{b: b, agentID: agentID}
+	return &Executor{
+		b:          b,
+		agentID:    agentID,
+		mode:       ApprovalYolo,
+		pending:    map[string]*pendingApproval{},
+		remembered: map[string]bool{},
+	}
 }
 
 // Run dispatches one model tool call and always returns the ToolResult
@@ -98,6 +110,9 @@ func (e *Executor) Run(ctx context.Context, call ai.ToolCall) ai.ToolResult {
 	toolArgs, err := json.Marshal(args)
 	if err != nil {
 		return fail(fmt.Errorf("tools: %s: re-encode arguments: %w", call.Name, err))
+	}
+	if err := e.awaitApproval(ctx, call, ent.perm); err != nil {
+		return fail(err)
 	}
 	toolCtx := resource.WithAgentID(bus.WithBus(ctx, e.b), e.agentID)
 	if !async {

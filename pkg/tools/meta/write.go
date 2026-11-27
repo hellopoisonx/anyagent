@@ -32,7 +32,8 @@ var writeDefinition = ai.Tool{
 	},
 }
 
-func (writeTool) Definition() ai.Tool { return writeDefinition }
+func (writeTool) Definition() ai.Tool          { return writeDefinition }
+func (writeTool) Permission() tools.Permission { return tools.PermWrite }
 
 func (writeTool) Execute(ctx context.Context, args string) (string, error) {
 	var a writeArgs

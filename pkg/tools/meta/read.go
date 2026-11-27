@@ -53,7 +53,8 @@ var readDefinition = ai.Tool{
 	},
 }
 
-func (readTool) Definition() ai.Tool { return readDefinition }
+func (readTool) Definition() ai.Tool          { return readDefinition }
+func (readTool) Permission() tools.Permission { return tools.PermRead }
 
 func (readTool) Execute(ctx context.Context, args string) (string, error) {
 	var a readArgs

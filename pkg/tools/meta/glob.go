@@ -39,7 +39,8 @@ var globDefinition = ai.Tool{
 	},
 }
 
-func (globTool) Definition() ai.Tool { return globDefinition }
+func (globTool) Definition() ai.Tool          { return globDefinition }
+func (globTool) Permission() tools.Permission { return tools.PermRead }
 
 func (globTool) Execute(ctx context.Context, args string) (string, error) {
 	var a globArgs

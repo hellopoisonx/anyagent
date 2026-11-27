@@ -49,7 +49,8 @@ var grepDefinition = ai.Tool{
 	},
 }
 
-func (grepTool) Definition() ai.Tool { return grepDefinition }
+func (grepTool) Definition() ai.Tool          { return grepDefinition }
+func (grepTool) Permission() tools.Permission { return tools.PermRead }
 
 func (grepTool) Execute(ctx context.Context, args string) (string, error) {
 	var a grepArgs

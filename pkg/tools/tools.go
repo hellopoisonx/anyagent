@@ -54,6 +54,7 @@ type entry struct {
 	tool   Tool
 	def    ai.Tool
 	schema *jsonschema.Schema
+	perm   Permission
 }
 
 var registry = map[string]entry{}
@@ -72,14 +73,27 @@ func Register(t Tool) {
 	if err != nil {
 		panic(fmt.Sprintf("tools: Register %s: invalid parameter schema: %v", def.Name, err))
 	}
+	perm := PermExec
+	if p, ok := t.(Permissioner); ok && p.Permission() != "" {
+		perm = p.Permission()
+	}
+	if !perm.Valid() {
+		panic(fmt.Sprintf("tools: Register %s: invalid permission %q", def.Name, perm))
+	}
 	def.Parameters = params
-	registry[def.Name] = entry{tool: t, def: def, schema: schema}
+	registry[def.Name] = entry{tool: t, def: def, schema: schema, perm: perm}
 }
 
 // Lookup returns the tool registered under name.
 func Lookup(name string) (Tool, bool) {
 	e, ok := registry[name]
 	return e.tool, ok
+}
+
+// PermissionOf returns the Permission tier of the tool registered under name.
+func PermissionOf(name string) (Permission, bool) {
+	e, ok := registry[name]
+	return e.perm, ok
 }
 
 // lookupEntry returns the full registry entry under name.

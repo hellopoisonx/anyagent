@@ -57,6 +57,10 @@ const (
 	KindReasoning Kind = "reasoning"
 	// KindToolCall announces a model tool call before execution.
 	KindToolCall Kind = "tool_call"
+	// KindApprovalRequired announces that a tool call is paused awaiting approval.
+	KindApprovalRequired Kind = "approval_required"
+	// KindApprovalResolved announces the verdict for a pending tool approval.
+	KindApprovalResolved Kind = "approval_resolved"
 	// KindToolResult carries a synchronous tool result.
 	KindToolResult Kind = "tool_result"
 	// KindDone carries the final answer text and ends the cycle.
@@ -66,13 +70,16 @@ const (
 // Event is one observer notification. JSON-tagged for direct SSE
 // forwarding; zero-valued fields are omitted.
 type Event struct {
-	Type      Kind   `json:"type"`
-	Turn      int    `json:"turn,omitempty"`
-	Delta     string `json:"delta,omitempty"`
-	CallID    string `json:"callID,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Arguments string `json:"arguments,omitempty"`
-	Output    string `json:"output,omitempty"`
+	Type       Kind             `json:"type"`
+	Turn       int              `json:"turn,omitempty"`
+	Delta      string           `json:"delta,omitempty"`
+	CallID     string           `json:"callID,omitempty"`
+	Name       string           `json:"name,omitempty"`
+	Arguments  string           `json:"arguments,omitempty"`
+	Permission tools.Permission `json:"permission,omitempty"`
+	Approved   *bool            `json:"approved,omitempty"`
+	Remember   bool             `json:"remember,omitempty"`
+	Output     string           `json:"output,omitempty"`
 }
 
 // Options configures one Loop. TenantID and AgentID default to "default"
@@ -95,6 +102,8 @@ type Options struct {
 	Workspace string
 	// MaxTurns bounds the tool loop per submission; 0 applies the default.
 	MaxTurns int
+	// ApprovalMode governs tool approval gating; empty defaults to tools.ApprovalYolo.
+	ApprovalMode tools.ApprovalMode
 }
 
 // Loop is one agent session's execution cycle. Create with New; Run is
@@ -128,6 +137,11 @@ func New(b *bus.Bus, opts Options) (*Loop, error) {
 		opts.MaxTurns = DefaultMaxTurns
 	}
 
+	mode, err := tools.ParseApprovalMode(string(opts.ApprovalMode))
+	if err != nil {
+		return nil, fmt.Errorf("loop: New: %w", err)
+	}
+	opts.ApprovalMode = mode
 	ctx := agent.New(opts.TenantID, opts.AgentID, b)
 	base, err := prompts.Base(opts.Role, opts.Style)
 	if err != nil {
@@ -140,6 +154,9 @@ func New(b *bus.Bus, opts Options) (*Loop, error) {
 	l := &Loop{ctx: ctx, bus: b, opts: opts}
 	l.track = ctxmgr.NewTrack(b, ctx.ID)
 	l.exec = tools.NewExecutor(b, ctx.ID)
+	if err := l.exec.SetApprovalMode(mode); err != nil {
+		return nil, fmt.Errorf("loop: New: %w", err)
+	}
 
 	// Seed the chain before the first run: the track subscribes in its
 	// constructor, so these events are guaranteed delivery; the bus FIFO
@@ -174,6 +191,26 @@ func (l *Loop) MaxTurns() int { return l.opts.MaxTurns }
 
 // Context exposes the session state (budget, audit, snapshot).
 func (l *Loop) Context() *agent.Context { return l.ctx }
+
+// ApprovalMode returns the session's active tool approval mode.
+func (l *Loop) ApprovalMode() tools.ApprovalMode { return l.exec.ApprovalMode() }
+
+// SetApprovalMode changes the session's active tool approval mode.
+func (l *Loop) SetApprovalMode(mode tools.ApprovalMode) error { return l.exec.SetApprovalMode(mode) }
+
+// PendingApprovals lists unsettled tool approval requests for this session.
+func (l *Loop) PendingApprovals() []tools.ApprovalRequest { return l.exec.PendingApprovals() }
+
+// RememberedTools returns a snapshot of remembered per-tool approval decisions.
+func (l *Loop) RememberedTools() map[string]bool { return l.exec.RememberedTools() }
+
+// ResolveApproval settles a pending tool approval request by callID.
+func (l *Loop) ResolveApproval(callID string, dec tools.ApprovalDecision) (tools.ApprovalResolution, error) {
+	return l.exec.ResolveApproval(callID, dec)
+}
+
+// CancelApprovals denies and unblocks all pending tool approvals on teardown.
+func (l *Loop) CancelApprovals(reason string) { l.exec.CancelApprovals(reason) }
 
 // Run executes one full cycle for input: fold the user message into the
 // chain, then turn on turn — assemble, stream, execute tools — until the
@@ -278,6 +315,29 @@ func (l *Loop) Run(ctx context.Context, input string, emit func(Event)) error {
 			if l.opts.Workspace != "" {
 				toolCtx = resource.WithWorkspace(ctx, l.opts.Workspace)
 			}
+			toolCtx = tools.WithApprovalObserver(toolCtx, tools.ApprovalObserver{
+				OnRequested: func(req tools.ApprovalRequest) {
+					notify(Event{
+						Type:       KindApprovalRequired,
+						Turn:       turn,
+						CallID:     req.CallID,
+						Name:       req.Name,
+						Arguments:  req.Arguments,
+						Permission: req.Permission,
+					})
+				},
+				OnResolved: func(res tools.ApprovalResolution) {
+					approved := res.Approved
+					notify(Event{
+						Type:     KindApprovalResolved,
+						Turn:     turn,
+						CallID:   res.CallID,
+						Name:     res.Name,
+						Approved: &approved,
+						Remember: res.Remember,
+					})
+				},
+			})
 			result := l.exec.Run(toolCtx, call)
 			l.track.Exec(ctxmgr.ToolResultOp(result))
 			notify(Event{Type: KindToolResult, Turn: turn, CallID: call.CallID, Name: call.Name, Output: result.Output})
