@@ -19,24 +19,28 @@ type editArgs struct {
 	All  bool   `json:"all"` // replace every occurrence instead of exactly one
 }
 
-var editDefinition = ai.Tool{
-	Name: "edit",
-	Description: "Replace an exact substring in a file. The old text must " +
-		"match exactly one occurrence unless all is true; empty old is an error.",
-	Parameters: map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"path": str("File path to edit"),
-			"old":  str("Exact text to replace; must identify the change uniquely"),
-			"new":  str("Replacement text"),
-			"all":  boolean("Replace every occurrence of old instead of exactly one"),
+var editDefinition = tools.Definition{
+	Tool: ai.Tool{
+		Name: "edit",
+		Description: "Replace an exact substring in a file. The old text must " +
+			"match exactly one occurrence unless all is true; empty old is an error.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path": str("File path to edit"),
+				"old":  str("Exact text to replace; must identify the change uniquely"),
+				"new":  str("Replacement text"),
+				"all":  boolean("Replace every occurrence of old instead of exactly one"),
+			},
+			"required":             []string{"path", "old", "new"},
+			"additionalProperties": false,
 		},
-		"required":             []string{"path", "old", "new"},
-		"additionalProperties": false,
 	},
+	Visibility: tools.VisibilityPreinstalled,
+	Enabled:    true,
 }
 
-func (editTool) Definition() ai.Tool          { return editDefinition }
+func (editTool) Definition() tools.Definition { return editDefinition }
 func (editTool) Permission() tools.Permission { return tools.PermWrite }
 
 func (editTool) Execute(ctx context.Context, args string) (string, error) {

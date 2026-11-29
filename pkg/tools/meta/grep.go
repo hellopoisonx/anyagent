@@ -29,27 +29,31 @@ type grepArgs struct {
 	Include    string `json:"include"` // directory reads: glob filter on base name, e.g. *.go
 }
 
-var grepDefinition = ai.Tool{
-	Name: "grep",
-	Description: "Search file content with a Go regular expression, printing " +
-		"path:line:text for each match. Path may be one file or a directory " +
-		"tree; binary files and files above 16 MiB are skipped. Dot-named " +
-		"entries are skipped unless hidden.",
-	Parameters: map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"pattern":     str("Go regular expression to match"),
-			"path":        str("File or directory to search, defaults to the process cwd"),
-			"ignore_case": boolean("Case-insensitive matching"),
-			"hidden":      boolean("Include dot-named entries under a directory"),
-			"include":     str("Directory reads: only search files whose base name matches this glob, e.g. *.go"),
+var grepDefinition = tools.Definition{
+	Tool: ai.Tool{
+		Name: "grep",
+		Description: "Search file content with a Go regular expression, printing " +
+			"path:line:text for each match. Path may be one file or a directory " +
+			"tree; binary files and files above 16 MiB are skipped. Dot-named " +
+			"entries are skipped unless hidden.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"pattern":     str("Go regular expression to match"),
+				"path":        str("File or directory to search, defaults to the process cwd"),
+				"ignore_case": boolean("Case-insensitive matching"),
+				"hidden":      boolean("Include dot-named entries under a directory"),
+				"include":     str("Directory reads: only search files whose base name matches this glob, e.g. *.go"),
+			},
+			"required":             []string{"pattern"},
+			"additionalProperties": false,
 		},
-		"required":             []string{"pattern"},
-		"additionalProperties": false,
 	},
+	Visibility: tools.VisibilityPreinstalled,
+	Enabled:    true,
 }
 
-func (grepTool) Definition() ai.Tool          { return grepDefinition }
+func (grepTool) Definition() tools.Definition { return grepDefinition }
 func (grepTool) Permission() tools.Permission { return tools.PermRead }
 
 func (grepTool) Execute(ctx context.Context, args string) (string, error) {

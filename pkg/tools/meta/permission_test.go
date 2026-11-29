@@ -28,5 +28,14 @@ func TestToolPermissions(t *testing.T) {
 		if got != perm {
 			t.Errorf("tool %q permission = %q, want %q", name, got, perm)
 		}
+		def, ok := tools.DefinitionOf(name)
+		if !ok {
+			t.Errorf("tool %q definition missing", name)
+			continue
+		}
+		if def.Visibility != tools.VisibilityPreinstalled || def.TenantID != "" || !def.Enabled {
+			t.Errorf("tool %q def = (visibility=%q, tenantID=%q, enabled=%v), want (preinstalled, \"\", true)",
+				name, def.Visibility, def.TenantID, def.Enabled)
+		}
 	}
 }

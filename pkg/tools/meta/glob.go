@@ -21,25 +21,29 @@ type globArgs struct {
 	Hidden  bool   `json:"hidden"`  // include dot-named entries
 }
 
-var globDefinition = ai.Tool{
-	Name: "glob",
-	Description: "Match files by glob pattern relative to path. Supports " +
-		"*, ?, [class] within one segment and ** spanning zero or more " +
-		"segments, e.g. **/*.go. Dot-named entries are skipped unless hidden " +
-		"or named literally in the pattern.",
-	Parameters: map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"pattern": str("Glob pattern relative to path, e.g. pkg/**/*.go or *.md"),
-			"path":    str("Base directory for matching, defaults to the process cwd"),
-			"hidden":  boolean("Include dot-named entries"),
+var globDefinition = tools.Definition{
+	Tool: ai.Tool{
+		Name: "glob",
+		Description: "Match files by glob pattern relative to path. Supports " +
+			"*, ?, [class] within one segment and ** spanning zero or more " +
+			"segments, e.g. **/*.go. Dot-named entries are skipped unless hidden " +
+			"or named literally in the pattern.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"pattern": str("Glob pattern relative to path, e.g. pkg/**/*.go or *.md"),
+				"path":    str("Base directory for matching, defaults to the process cwd"),
+				"hidden":  boolean("Include dot-named entries"),
+			},
+			"required":             []string{"pattern"},
+			"additionalProperties": false,
 		},
-		"required":             []string{"pattern"},
-		"additionalProperties": false,
 	},
+	Visibility: tools.VisibilityPreinstalled,
+	Enabled:    true,
 }
 
-func (globTool) Definition() ai.Tool          { return globDefinition }
+func (globTool) Definition() tools.Definition { return globDefinition }
 func (globTool) Permission() tools.Permission { return tools.PermRead }
 
 func (globTool) Execute(ctx context.Context, args string) (string, error) {

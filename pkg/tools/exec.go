@@ -57,8 +57,9 @@ func (c Completed) Message() ai.Message {
 // invocation ID while the tool runs in the background and its outcome is
 // published as an EventCompleted event. Safe for concurrent use.
 type Executor struct {
-	b       *bus.Bus
-	agentID string
+	b        *bus.Bus
+	tenantID string
+	agentID  string
 
 	mu         sync.Mutex
 	mode       ApprovalMode
@@ -67,14 +68,17 @@ type Executor struct {
 }
 
 // NewExecutor creates an executor publishing completion events for
-// agentID on the tenant bus b. A nil bus or empty agentID is a
-// programming error and panics.
-func NewExecutor(b *bus.Bus, agentID string) *Executor {
+// agentID on the tenant bus b. tenantID scopes visible tools to
+// preinstalled tools plus those owned by tenantID (empty means
+// preinstalled tools only). A nil bus or empty agentID is a programming
+// error and panics.
+func NewExecutor(b *bus.Bus, tenantID, agentID string) *Executor {
 	if b == nil || agentID == "" {
 		panic("tools: NewExecutor: bus must be non-nil and agentID non-empty")
 	}
 	return &Executor{
 		b:          b,
+		tenantID:   tenantID,
 		agentID:    agentID,
 		mode:       ApprovalYolo,
 		pending:    map[string]*pendingApproval{},
@@ -90,9 +94,12 @@ func (e *Executor) Run(ctx context.Context, call ai.ToolCall) ai.ToolResult {
 	fail := func(err error) ai.ToolResult {
 		return ai.ToolResult{CallID: call.CallID, Output: "error: " + err.Error()}
 	}
-	ent, ok := lookupEntry(call.Name)
+	ent, ok := lookupEntry(e.tenantID, call.Name)
 	if !ok {
 		return fail(fmt.Errorf("tools: unknown tool %q", call.Name))
+	}
+	if !ent.def.Enabled {
+		return fail(fmt.Errorf("tools: tool %q is disabled", call.Name))
 	}
 	raw := strings.TrimSpace(call.Arguments)
 	if raw == "" {

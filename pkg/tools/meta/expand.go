@@ -27,24 +27,28 @@ type expandArgs struct {
 	Limit  int    `json:"limit"`  // max bytes per page, default 4096
 }
 
-var expandDefinition = ai.Tool{
-	Name: "expand_tool_result",
-	Description: "Page through the full output of a tool result that was " +
-		"truncated (its tool_result carried a truncation stub). Pass the " +
-		"call_id from the stub; offset/limit select the byte window.",
-	Parameters: map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"call_id": str("call_id of the truncated tool_result, from the stub"),
-			"offset":  num("0-based byte offset into the full output (default 0)"),
-			"limit":   num("maximum bytes to return per page (default 4096)"),
+var expandDefinition = tools.Definition{
+	Tool: ai.Tool{
+		Name: "expand_tool_result",
+		Description: "Page through the full output of a tool result that was " +
+			"truncated (its tool_result carried a truncation stub). Pass the " +
+			"call_id from the stub; offset/limit select the byte window.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"call_id": str("call_id of the truncated tool_result, from the stub"),
+				"offset":  num("0-based byte offset into the full output (default 0)"),
+				"limit":   num("maximum bytes to return per page (default 4096)"),
+			},
+			"required":             []string{"call_id"},
+			"additionalProperties": false,
 		},
-		"required":             []string{"call_id"},
-		"additionalProperties": false,
 	},
+	Visibility: tools.VisibilityPreinstalled,
+	Enabled:    true,
 }
 
-func (expandTool) Definition() ai.Tool          { return expandDefinition }
+func (expandTool) Definition() tools.Definition { return expandDefinition }
 func (expandTool) Permission() tools.Permission { return tools.PermRead }
 
 func (expandTool) Execute(ctx context.Context, args string) (string, error) {

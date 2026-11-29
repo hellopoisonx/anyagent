@@ -19,7 +19,7 @@ func TestBashAsyncThroughExecutor(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
 
-	ex := tools.NewExecutor(b, "ag1")
+	ex := tools.NewExecutor(b, "", "ag1")
 	completed := make(chan tools.Completed, 1)
 	bus.Subscribe(b, string(tools.EventCompleted), func(_ context.Context, e bus.Event[tools.Completed]) error {
 		completed <- e.Payload
@@ -53,7 +53,7 @@ func TestBashSyncThroughExecutor(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
 
-	ex := tools.NewExecutor(b, "ag1")
+	ex := tools.NewExecutor(b, "", "ag1")
 
 	res := ex.Run(context.Background(), ai.ToolCall{
 		CallID: "c2", Name: "bash",
@@ -74,7 +74,7 @@ func TestExpandToolResult(t *testing.T) {
 
 	full := strings.Repeat("ab", 6000) // 12000 bytes
 	tools.StoreToolOutput("call_page", full)
-	ex := tools.NewExecutor(b, "ag1")
+	ex := tools.NewExecutor(b, "", "ag1")
 
 	page := func(args string) string {
 		res := ex.Run(context.Background(), ai.ToolCall{

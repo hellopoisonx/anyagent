@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"sort"
+	"sync"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 
@@ -33,11 +34,36 @@ import (
 // declaring its own parameter under this name is a programming error.
 const AsyncParam = "async"
 
+// Visibility classifies a tool's tenant isolation level.
+type Visibility string
+
+const (
+	// VisibilityPreinstalled makes a tool visible to every tenant.
+	VisibilityPreinstalled Visibility = "preinstalled"
+	// VisibilityTenant restricts a tool to its owning TenantID.
+	VisibilityTenant Visibility = "tenant"
+)
+
+// Valid reports whether v is a recognized Visibility level.
+func (v Visibility) Valid() bool {
+	return v == VisibilityPreinstalled || v == VisibilityTenant
+}
+
+// Definition pairs a tool's model-facing declaration (ai.Tool) with its
+// registry-level tenant isolation visibility and enablement state.
+type Definition struct {
+	ai.Tool
+	Visibility Visibility `json:"visibility"`
+	TenantID   string     `json:"tenantID,omitempty"`
+	Enabled    bool       `json:"enabled"`
+}
+
 // Tool is one callable function the model may invoke.
 type Tool interface {
-	// Definition is the model-facing declaration; its Name is the
-	// registry key.
-	Definition() ai.Tool
+	// Definition is the tool's declaration (model-facing ai.Tool plus
+	// visibility and enablement); its Name (scoped by TenantID when
+	// VisibilityTenant) is the registry key.
+	Definition() Definition
 	// Execute runs the tool with the raw JSON arguments produced by the
 	// model (ai.ToolCall.Arguments) and returns the text fed back as the
 	// ToolResult output. An error means the tool could not run
@@ -47,24 +73,48 @@ type Tool interface {
 	Execute(ctx context.Context, args string) (string, error)
 }
 
+type registryKey struct {
+	tenantID string // empty for preinstalled tools
+	name     string
+}
+
 // entry is one registered tool plus the derived dispatch state: the
-// effective model-facing definition (AsyncParam injected) and its
+// effective definition (AsyncParam injected into def.Parameters) and its
 // compiled parameter schema for argument validation.
 type entry struct {
 	tool   Tool
-	def    ai.Tool
+	def    Definition
 	schema *jsonschema.Schema
 	perm   Permission
 }
 
-var registry = map[string]entry{}
+var (
+	registryMu sync.RWMutex
+	registry   = map[registryKey]entry{}
+)
 
-// Register adds t to the registry under its Definition().Name, replacing
-// any tool already registered under that name. A schema that rejects the
-// AsyncParam injection or fails to compile is a programming error and
-// panics.
+// Register adds t to the registry under its (TenantID, Name) key, replacing
+// any tool already registered under that key. Invalid visibility/tenant
+// configuration, a schema that rejects the AsyncParam injection or fails to
+// compile, or an invalid permission tier is a programming error and panics.
 func Register(t Tool) {
 	def := t.Definition()
+	if def.Name == "" {
+		panic("tools: Register: empty tool name")
+	}
+	if !def.Visibility.Valid() {
+		panic(fmt.Sprintf("tools: Register %s: invalid visibility %q", def.Name, def.Visibility))
+	}
+	switch def.Visibility {
+	case VisibilityPreinstalled:
+		if def.TenantID != "" {
+			panic(fmt.Sprintf("tools: Register %s: preinstalled tool must not set tenantID %q", def.Name, def.TenantID))
+		}
+	case VisibilityTenant:
+		if def.TenantID == "" {
+			panic(fmt.Sprintf("tools: Register %s: tenant tool requires non-empty tenantID", def.Name))
+		}
+	}
 	params, err := injectAsyncParam(def.Parameters)
 	if err != nil {
 		panic(fmt.Sprintf("tools: Register %s: %v", def.Name, err))
@@ -81,46 +131,122 @@ func Register(t Tool) {
 		panic(fmt.Sprintf("tools: Register %s: invalid permission %q", def.Name, perm))
 	}
 	def.Parameters = params
-	registry[def.Name] = entry{tool: t, def: def, schema: schema, perm: perm}
+	registryMu.Lock()
+	registry[registryKey{tenantID: def.TenantID, name: def.Name}] = entry{
+		tool:   t,
+		def:    def,
+		schema: schema,
+		perm:   perm,
+	}
+	registryMu.Unlock()
 }
 
-// Lookup returns the tool registered under name.
+// Lookup returns the preinstalled tool registered under name.
 func Lookup(name string) (Tool, bool) {
-	e, ok := registry[name]
+	return LookupForTenant("", name)
+}
+
+// LookupForTenant returns the tool visible to tenantID under name, preferring
+// a tenant-owned registration over a preinstalled one.
+func LookupForTenant(tenantID, name string) (Tool, bool) {
+	e, ok := lookupEntry(tenantID, name)
 	return e.tool, ok
 }
 
-// PermissionOf returns the Permission tier of the tool registered under name.
+// DefinitionOf returns the effective Definition of the preinstalled tool under name.
+func DefinitionOf(name string) (Definition, bool) {
+	return DefinitionForTenant("", name)
+}
+
+// DefinitionForTenant returns the effective Definition visible to tenantID under name.
+func DefinitionForTenant(tenantID, name string) (Definition, bool) {
+	e, ok := lookupEntry(tenantID, name)
+	return e.def, ok
+}
+
+// PermissionOf returns the Permission tier of the preinstalled tool under name.
 func PermissionOf(name string) (Permission, bool) {
-	e, ok := registry[name]
+	return PermissionForTenant("", name)
+}
+
+// PermissionForTenant returns the Permission tier of the tool visible to tenantID under name.
+func PermissionForTenant(tenantID, name string) (Permission, bool) {
+	e, ok := lookupEntry(tenantID, name)
 	return e.perm, ok
 }
 
-// lookupEntry returns the full registry entry under name.
-func lookupEntry(name string) (entry, bool) {
-	e, ok := registry[name]
+// lookupEntry returns the registry entry visible to tenantID under name.
+func lookupEntry(tenantID, name string) (entry, bool) {
+	registryMu.RLock()
+	defer registryMu.RUnlock()
+	if tenantID != "" {
+		if e, ok := registry[registryKey{tenantID: tenantID, name: name}]; ok {
+			return e, true
+		}
+	}
+	e, ok := registry[registryKey{name: name}]
 	return e, ok
 }
 
-// Names returns the sorted names of every registered tool.
-func Names() []string {
-	names := make([]string, 0, len(registry))
-	for name := range registry {
-		names = append(names, name)
+// visibleEntries returns every enabled entry visible to tenantID, sorted by
+// tool name. A tenant-owned entry shadows a preinstalled tool of the same name.
+func visibleEntries(tenantID string) []entry {
+	registryMu.RLock()
+	merged := make(map[string]entry, len(registry))
+	for k, e := range registry {
+		if k.tenantID == "" {
+			merged[k.name] = e
+		}
 	}
-	sort.Strings(names)
+	if tenantID != "" {
+		for k, e := range registry {
+			if k.tenantID == tenantID {
+				merged[k.name] = e
+			}
+		}
+	}
+	registryMu.RUnlock()
+
+	out := make([]entry, 0, len(merged))
+	for _, e := range merged {
+		if e.def.Enabled {
+			out = append(out, e)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].def.Name < out[j].def.Name })
+	return out
+}
+
+// Names returns the sorted names of every enabled preinstalled tool.
+func Names() []string {
+	return NamesForTenant("")
+}
+
+// NamesForTenant returns the sorted names of every enabled tool visible to tenantID.
+func NamesForTenant(tenantID string) []string {
+	entries := visibleEntries(tenantID)
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.def.Name
+	}
 	return names
 }
 
-// Definitions returns the model-facing declarations of every registered
-// tool — AsyncParam injected — sorted by name so requests are
-// deterministic; the result feeds ai.Options.Tools directly. The caller
-// must not mutate the schemas.
+// Definitions returns the model-facing declarations of every enabled
+// preinstalled tool — AsyncParam injected — sorted by name.
 func Definitions() []ai.Tool {
-	names := Names()
-	defs := make([]ai.Tool, 0, len(names))
-	for _, name := range names {
-		defs = append(defs, registry[name].def)
+	return DefinitionsForTenant("")
+}
+
+// DefinitionsForTenant returns the model-facing declarations of every enabled
+// tool visible to tenantID — AsyncParam injected — sorted by name so requests
+// are deterministic; the result feeds ai.Options.Tools directly. The caller
+// must not mutate the schemas.
+func DefinitionsForTenant(tenantID string) []ai.Tool {
+	entries := visibleEntries(tenantID)
+	defs := make([]ai.Tool, len(entries))
+	for i, e := range entries {
+		defs[i] = e.def.Tool
 	}
 	return defs
 }

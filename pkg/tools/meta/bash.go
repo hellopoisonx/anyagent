@@ -24,23 +24,27 @@ type bashArgs struct {
 	Timeout float64 `json:"timeout"` // seconds; 0 → default 60, cap 3600
 }
 
-var bashDefinition = ai.Tool{
-	Name: "bash",
-	Description: "Execute a command with bash and return combined stdout+stderr. " +
-		"Non-zero exits are reported in the output as an exit-status line.",
-	Parameters: map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"command": str("The bash command to run"),
-			"cwd":     str("Working directory for the command; defaults to the process cwd"),
-			"timeout": num("Timeout in seconds; default 60, maximum 3600"),
+var bashDefinition = tools.Definition{
+	Tool: ai.Tool{
+		Name: "bash",
+		Description: "Execute a command with bash and return combined stdout+stderr. " +
+			"Non-zero exits are reported in the output as an exit-status line.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"command": str("The bash command to run"),
+				"cwd":     str("Working directory for the command; defaults to the process cwd"),
+				"timeout": num("Timeout in seconds; default 60, maximum 3600"),
+			},
+			"required":             []string{"command"},
+			"additionalProperties": false,
 		},
-		"required":             []string{"command"},
-		"additionalProperties": false,
 	},
+	Visibility: tools.VisibilityPreinstalled,
+	Enabled:    true,
 }
 
-func (bashTool) Definition() ai.Tool          { return bashDefinition }
+func (bashTool) Definition() tools.Definition { return bashDefinition }
 func (bashTool) Permission() tools.Permission { return tools.PermExec }
 
 func (bashTool) Execute(ctx context.Context, args string) (string, error) {

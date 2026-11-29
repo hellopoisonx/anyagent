@@ -153,7 +153,7 @@ func New(b *bus.Bus, opts Options) (*Loop, error) {
 
 	l := &Loop{ctx: ctx, bus: b, opts: opts}
 	l.track = ctxmgr.NewTrack(b, ctx.ID)
-	l.exec = tools.NewExecutor(b, ctx.ID)
+	l.exec = tools.NewExecutor(b, ctx.TenantID, ctx.ID)
 	if err := l.exec.SetApprovalMode(mode); err != nil {
 		return nil, fmt.Errorf("loop: New: %w", err)
 	}
@@ -248,7 +248,7 @@ func (l *Loop) Run(ctx context.Context, input string, emit func(Event)) error {
 		resp, err := ai.GenerateStream(ctx, ai.Request{
 			Adapter: l.opts.Adapter,
 			Model:   l.opts.Model,
-			Tools:   tools.Definitions(),
+			Tools:   tools.DefinitionsForTenant(l.ctx.TenantID),
 			APIKey:  l.opts.APIKey,
 			BaseURL: l.opts.BaseURL,
 			Effort:  l.opts.Effort,

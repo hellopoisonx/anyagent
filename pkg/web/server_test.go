@@ -29,17 +29,21 @@ import (
 // echoTool echoes its "text" argument back; the model-side fixture calls it.
 type echoTool struct{}
 
-func (echoTool) Definition() ai.Tool {
-	return ai.Tool{
-		Name:        "echo",
-		Description: "echoes the text argument back",
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"text": map[string]any{"type": "string"},
+func (echoTool) Definition() tools.Definition {
+	return tools.Definition{
+		Tool: ai.Tool{
+			Name:        "echo",
+			Description: "echoes the text argument back",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"text": map[string]any{"type": "string"},
+				},
+				"required": []string{"text"},
 			},
-			"required": []string{"text"},
 		},
+		Visibility: tools.VisibilityPreinstalled,
+		Enabled:    true,
 	}
 }
 
@@ -302,9 +306,12 @@ func TestFullCycleOverHTTP(t *testing.T) {
 		where int
 		sub   string
 	}{
-		{0, `"name":"echo"`}, {0, "say hi through the echo tool"},
-		{1, `"type":"function_call"`}, {1, "function_call_output"},
-		{1, "Hello from echo tool."}, {1, "say hi through the echo tool"},
+		{0, `"name":"echo"`},
+		{0, "say hi through the echo tool"},
+		{1, `"type":"function_call"`},
+		{1, "function_call_output"},
+		{1, "Hello from echo tool."},
+		{1, "say hi through the echo tool"},
 	} {
 		if !strings.Contains(bodies[want.where], want.sub) {
 			t.Errorf("request %d body missing %q", want.where, want.sub)

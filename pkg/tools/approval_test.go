@@ -38,7 +38,7 @@ func newApprovalExecutor(t *testing.T, mode ApprovalMode) *Executor {
 	t.Helper()
 	b := bus.New()
 	t.Cleanup(func() { _ = b.Close() })
-	ex := NewExecutor(b, "ag-approval")
+	ex := NewExecutor(b, "", "ag-approval")
 	if err := ex.SetApprovalMode(mode); err != nil {
 		t.Fatalf("SetApprovalMode(%q): %v", mode, err)
 	}
@@ -256,7 +256,7 @@ func TestApprovalRemember(t *testing.T) {
 func TestApprovalEvents(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
-	ex := NewExecutor(b, "ag-events")
+	ex := NewExecutor(b, "", "ag-events")
 	if err := ex.SetApprovalMode(ApprovalAsk); err != nil {
 		t.Fatalf("SetApprovalMode: %v", err)
 	}
@@ -327,7 +327,7 @@ func TestApprovalEvents(t *testing.T) {
 func TestApprovalGatesAsyncBeforeSpawn(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
-	ex := NewExecutor(b, "ag-async")
+	ex := NewExecutor(b, "", "ag-async")
 	if err := ex.SetApprovalMode(ApprovalWrite); err != nil {
 		t.Fatalf("SetApprovalMode: %v", err)
 	}

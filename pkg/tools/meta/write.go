@@ -18,21 +18,25 @@ type writeArgs struct {
 	Content string `json:"content"`
 }
 
-var writeDefinition = ai.Tool{
-	Name:        "write",
-	Description: "Create or overwrite a file, or deliver content to a writable <type>://<path> resource link (e.g. file://, agent://, time://).",
-	Parameters: map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"path":    str("File path or writable <type>://<path> resource link"),
-			"content": str("Full file content"),
+var writeDefinition = tools.Definition{
+	Tool: ai.Tool{
+		Name:        "write",
+		Description: "Create or overwrite a file, or deliver content to a writable <type>://<path> resource link (e.g. file://, agent://, time://).",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path":    str("File path or writable <type>://<path> resource link"),
+				"content": str("Full file content"),
+			},
+			"required":             []string{"path", "content"},
+			"additionalProperties": false,
 		},
-		"required":             []string{"path", "content"},
-		"additionalProperties": false,
 	},
+	Visibility: tools.VisibilityPreinstalled,
+	Enabled:    true,
 }
 
-func (writeTool) Definition() ai.Tool          { return writeDefinition }
+func (writeTool) Definition() tools.Definition { return writeDefinition }
 func (writeTool) Permission() tools.Permission { return tools.PermWrite }
 
 func (writeTool) Execute(ctx context.Context, args string) (string, error) {

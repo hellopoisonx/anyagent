@@ -29,31 +29,35 @@ type readArgs struct {
 	Depth     int    `json:"depth"`     // recursive only: max levels below path, 0 = unlimited
 }
 
-var readDefinition = ai.Tool{
-	Name: "read",
-	Description: "Read a file's text content, list a directory's entries, or resolve a <type>://<path> resource link " +
-		"(e.g. manifest://, file://, agent://, time://). " +
-		"Files support line ranges via offset/limit. Directories list direct " +
-		"children, or the whole subtree with recursive (depth caps levels " +
-		"below path, 0 = unlimited). meta includes size/mode/mtime; hidden " +
-		"includes dot-named entries in listings.",
-	Parameters: map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"path":      str("File/directory path or <type>://<path> resource link"),
-			"offset":    num("File reads: 1-based first line to return"),
-			"limit":     num("File reads: maximum number of lines to return"),
-			"meta":      boolean("Include size, mode, and modification time"),
-			"hidden":    boolean("Directory reads: include dot-named entries"),
-			"recursive": boolean("Directory reads: walk subdirectories"),
-			"depth":     num("Directory reads with recursive: maximum depth below path, 0 = unlimited"),
+var readDefinition = tools.Definition{
+	Tool: ai.Tool{
+		Name: "read",
+		Description: "Read a file's text content, list a directory's entries, or resolve a <type>://<path> resource link " +
+			"(e.g. manifest://, file://, agent://, time://). " +
+			"Files support line ranges via offset/limit. Directories list direct " +
+			"children, or the whole subtree with recursive (depth caps levels " +
+			"below path, 0 = unlimited). meta includes size/mode/mtime; hidden " +
+			"includes dot-named entries in listings.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path":      str("File/directory path or <type>://<path> resource link"),
+				"offset":    num("File reads: 1-based first line to return"),
+				"limit":     num("File reads: maximum number of lines to return"),
+				"meta":      boolean("Include size, mode, and modification time"),
+				"hidden":    boolean("Directory reads: include dot-named entries"),
+				"recursive": boolean("Directory reads: walk subdirectories"),
+				"depth":     num("Directory reads with recursive: maximum depth below path, 0 = unlimited"),
+			},
+			"required":             []string{"path"},
+			"additionalProperties": false,
 		},
-		"required":             []string{"path"},
-		"additionalProperties": false,
 	},
+	Visibility: tools.VisibilityPreinstalled,
+	Enabled:    true,
 }
 
-func (readTool) Definition() ai.Tool          { return readDefinition }
+func (readTool) Definition() tools.Definition { return readDefinition }
 func (readTool) Permission() tools.Permission { return tools.PermRead }
 
 func (readTool) Execute(ctx context.Context, args string) (string, error) {

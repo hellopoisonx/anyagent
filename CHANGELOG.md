@@ -42,6 +42,10 @@ All notable changes to this project will be documented in this file.
   - `resolve` 经 `POST /api/agents/:id/approvals/:callID`（`url.PathEscape(callID)`，非 `200` 视为失败）提交裁决，期间 `/runs` 流保持打开；`approval_resolved` 渲染为 `[approval] <tool> approved|denied [(remembered)]`。
   - 提交失败或卡片处 stdin 关闭时 `run` 返回错误并断开 `/runs` 流，后端取消运行，工具不会执行。
   - 新增 [cmd/tui/main_test.go](cmd/tui/main_test.go)：`TestParseVerdict` 解析矩阵；`TestApprovalCard` 以脚本化模型和真实 `pkg/web`/executor 在 `ask` 模式下端到端驱动 `main`（记忆的同意、带原因的拒绝、stdin 关闭放弃），并经代理注入 `baseURL` 补齐 TUI 无 baseURL 参数的空白。
+- **工具租户隔离可见性与启用状态 (`pkg/tools`)**：
+  - 新增 `Visibility`（`VisibilityPreinstalled` = `"preinstalled"` 全租户可见、`VisibilityTenant` = `"tenant"` 仅归属租户可见，附 `Valid()` 校验）与 `Definition`（内嵌 `ai.Tool`，增加 `Visibility`/`TenantID`/`Enabled` 字段）。
+  - 注册表改为受 `sync.RWMutex` 保护的 `(tenantID, name)` 双键映射，新增 `LookupForTenant`、`DefinitionOf`/`DefinitionForTenant`、`PermissionForTenant`、`NamesForTenant`、`DefinitionsForTenant`；同名的租户级注册覆盖 `preinstalled` 工具（可覆盖实现或单独禁用），`Names*`/`Definitions*` 自动过滤 `Enabled == false` 的工具。
+  - 测试覆盖：[pkg/tools/exec_test.go](pkg/tools/exec_test.go) 新增 `TestVisibilityAndTenantIsolation`、`TestEnabledFlag`、`TestRegisterVisibilityValidation`；[pkg/tools/meta/permission_test.go](pkg/tools/meta/permission_test.go) 校验全部内置工具均为 `preinstalled` 且启用。
 
 ### Changed
 - **事件总线 (`pkg/bus`)**：新增 `WithBus`/`FromContext` 上下文透传与 `(*Bus).OnClose` 关闭钩子。
@@ -53,3 +57,8 @@ All notable changes to this project will be documented in this file.
   - `ctxmgr.Track` 订阅 `agent.message` 与 `time.delivered`，并通过 `turnClosed`（兼容 `RoleAssistant` 与 `RoleNotification`）有序折叠到达消息。
   - `cmd/anyagent/main.go` 显式引入 `_ "anyagent/pkg/resource/builtin"` 触发内置提供方注册。
 - **会话注销 (`pkg/web`)**：`DELETE /api/agents/:id` 在关闭租户总线前调用 `loop.CancelApprovals`，拒绝挂起审批并解除其对运行循环的阻塞。
+- **工具接口、执行器与内置元工具 (`pkg/tools`, `pkg/tools/meta`)**：
+  - `Tool.Definition()` 返回类型由 `ai.Tool` 改为 `Definition`；`Register` 在 `Visibility` 非法、`preinstalled` 设置 `TenantID` 或 `tenant` 缺少 `TenantID` 时 panic。
+  - `Lookup`/`PermissionOf`/`Names`/`Definitions` 收窄为 `preinstalled` 视图；`NewExecutor(b, tenantID, agentID)` 绑定租户，`Executor.Run` 对跨租户不可见工具返回 `unknown tool`，对已禁用工具在参数校验与审批前返回 `tool "<name>" is disabled`。
+  - 7 个内置元工具（`bash`/`read`/`write`/`edit`/`glob`/`grep`/`expand_tool_result`）全部声明 `VisibilityPreinstalled` 与 `Enabled: true`。
+- **执行循环 (`pkg/loop`)**：`loop.New` 向 `tools.NewExecutor` 传入 `ctx.TenantID`，`loop.Run` 改用 `tools.DefinitionsForTenant(l.ctx.TenantID)` 下发当前租户可见且启用的工具定义。

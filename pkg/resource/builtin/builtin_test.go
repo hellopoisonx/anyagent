@@ -34,15 +34,19 @@ type blockingTool struct {
 	release chan struct{}
 }
 
-func (b blockingTool) Definition() ai.Tool {
-	return ai.Tool{
-		Name:        b.name,
-		Description: "test async manifest tool",
-		Parameters: map[string]any{
-			"type":                 "object",
-			"properties":           map[string]any{},
-			"additionalProperties": false,
+func (b blockingTool) Definition() tools.Definition {
+	return tools.Definition{
+		Tool: ai.Tool{
+			Name:        b.name,
+			Description: "test async manifest tool",
+			Parameters: map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"additionalProperties": false,
+			},
 		},
+		Visibility: tools.VisibilityPreinstalled,
+		Enabled:    true,
 	}
 }
 
@@ -99,7 +103,7 @@ func TestManifestResolver(t *testing.T) {
 		release: make(chan struct{}),
 	}
 	tools.Register(bt)
-	ex := tools.NewExecutor(b, "ag-manifest")
+	ex := tools.NewExecutor(b, "", "ag-manifest")
 
 	doneCh := make(chan tools.Completed, 1)
 	bus.Subscribe(b, string(tools.EventCompleted), func(_ context.Context, e bus.Event[tools.Completed]) error {
@@ -368,7 +372,7 @@ func TestMetaToolsResourceLinks(t *testing.T) {
 	defer b.Close()
 	dir := t.TempDir()
 	ctx := resource.WithWorkspace(context.Background(), dir)
-	ex := tools.NewExecutor(b, "agt-tool")
+	ex := tools.NewExecutor(b, "", "agt-tool")
 
 	wFile := ex.Run(ctx, ai.ToolCall{
 		CallID:    "cw1",

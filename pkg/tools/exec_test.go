@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,13 +16,13 @@ import (
 // stubTool records the raw arguments it receives and replays a canned
 // outcome; args is buffered so asynchronous runs never block.
 type stubTool struct {
-	def  ai.Tool
+	def  Definition
 	out  string
 	err  error
 	args chan string
 }
 
-func (s stubTool) Definition() ai.Tool { return s.def }
+func (s stubTool) Definition() Definition { return s.def }
 
 func (s stubTool) Execute(_ context.Context, args string) (string, error) {
 	if s.args != nil {
@@ -30,18 +31,22 @@ func (s stubTool) Execute(_ context.Context, args string) (string, error) {
 	return s.out, s.err
 }
 
-func stubDef(name string) ai.Tool {
-	return ai.Tool{
-		Name:        name,
-		Description: "test stub",
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"command": map[string]any{"type": "string"},
+func stubDef(name string) Definition {
+	return Definition{
+		Tool: ai.Tool{
+			Name:        name,
+			Description: "test stub",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"command": map[string]any{"type": "string"},
+				},
+				"required":             []string{"command"},
+				"additionalProperties": false,
 			},
-			"required":             []string{"command"},
-			"additionalProperties": false,
 		},
+		Visibility: VisibilityPreinstalled,
+		Enabled:    true,
 	}
 }
 
@@ -57,7 +62,7 @@ func registerStub(t *testing.T, name, out string, err error) stubTool {
 // is returned as the ToolResult.
 func TestRunSync(t *testing.T) {
 	stub := registerStub(t, "stub_sync", "hello", nil)
-	ex := NewExecutor(bus.New(), "ag1")
+	ex := NewExecutor(bus.New(), "", "ag1")
 	defer ex.b.Close()
 
 	res := ex.Run(context.Background(), ai.ToolCall{
@@ -92,7 +97,7 @@ func TestRunAsync(t *testing.T) {
 	defer b.Close()
 
 	registerStub(t, "stub_async", "world", nil)
-	ex := NewExecutor(b, "ag1")
+	ex := NewExecutor(b, "", "ag1")
 
 	completed := make(chan Completed, 1)
 	bus.Subscribe(b, string(EventCompleted), func(_ context.Context, e bus.Event[Completed]) error {
@@ -151,7 +156,7 @@ func TestAsyncPlaceholderRoundTrip(t *testing.T) {
 // with nothing stored.
 func TestRunTruncatesOversizedOutput(t *testing.T) {
 	registerStub(t, "stub_huge", strings.Repeat("x", OutputViewLimit+1), nil)
-	ex := NewExecutor(bus.New(), "ag1")
+	ex := NewExecutor(bus.New(), "", "ag1")
 	defer ex.b.Close()
 
 	res := ex.Run(context.Background(), ai.ToolCall{
@@ -188,7 +193,7 @@ func TestRunAsyncTruncatesOutput(t *testing.T) {
 	defer b.Close()
 
 	registerStub(t, "stub_async_huge", strings.Repeat("y", OutputViewLimit+10), nil)
-	ex := NewExecutor(b, "ag1")
+	ex := NewExecutor(b, "", "ag1")
 
 	completed := make(chan Completed, 1)
 	bus.Subscribe(b, string(EventCompleted), func(_ context.Context, e bus.Event[Completed]) error {
@@ -228,7 +233,7 @@ func TestRunAsyncFailure(t *testing.T) {
 	defer b.Close()
 
 	registerStub(t, "stub_fail", "", errors.New("boom"))
-	ex := NewExecutor(b, "ag1")
+	ex := NewExecutor(b, "", "ag1")
 
 	completed := make(chan Completed, 1)
 	bus.Subscribe(b, string(EventCompleted), func(_ context.Context, e bus.Event[Completed]) error {
@@ -255,7 +260,7 @@ func TestRunAsyncFailure(t *testing.T) {
 // failure; the model still gets a result for its call.
 func TestRunValidation(t *testing.T) {
 	stub := registerStub(t, "stub_validate", "ok", nil)
-	ex := NewExecutor(bus.New(), "ag1")
+	ex := NewExecutor(bus.New(), "", "ag1")
 	defer ex.b.Close()
 
 	cases := map[string]string{
@@ -320,5 +325,140 @@ func TestCompletedMessage(t *testing.T) {
 	c.Output = "boom"
 	if want := "async tool result arrived: bash (invocation inv_1) failed\nboom"; c.Message().Content != want {
 		t.Errorf("failed content = %q, want %q", c.Message().Content, want)
+	}
+}
+
+func TestVisibilityAndTenantIsolation(t *testing.T) {
+	pre := stubDef("iso_preinstalled")
+	Register(stubTool{def: pre, out: "from-pre", args: make(chan string, 2)})
+
+	t1Def := stubDef("iso_tenant_only")
+	t1Def.Visibility = VisibilityTenant
+	t1Def.TenantID = "tenant-a"
+	Register(stubTool{def: t1Def, out: "from-a", args: make(chan string, 2)})
+
+	// Tenant A shadows the preinstalled tool with its own implementation.
+	override := stubDef("iso_preinstalled")
+	override.Visibility = VisibilityTenant
+	override.TenantID = "tenant-a"
+	Register(stubTool{def: override, out: "from-a-override", args: make(chan string, 2)})
+
+	if !slices.Contains(Names(), "iso_preinstalled") {
+		t.Error("preinstalled tool missing from Names()")
+	}
+	if slices.Contains(Names(), "iso_tenant_only") {
+		t.Error("tenant tool leaked into global Names()")
+	}
+	if !slices.Contains(NamesForTenant("tenant-a"), "iso_tenant_only") {
+		t.Error("tenant-a cannot see its own tool")
+	}
+	if slices.Contains(NamesForTenant("tenant-b"), "iso_tenant_only") {
+		t.Error("tenant-a tool leaked to tenant-b")
+	}
+
+	b := bus.New()
+	defer b.Close()
+	exA := NewExecutor(b, "tenant-a", "agA")
+	exB := NewExecutor(b, "tenant-b", "agB")
+
+	if got := exA.Run(context.Background(), ai.ToolCall{CallID: "1", Name: "iso_tenant_only", Arguments: `{"command":"x"}`}).Output; got != "from-a" {
+		t.Errorf("tenant-a own tool = %q, want %q", got, "from-a")
+	}
+	if got := exB.Run(context.Background(), ai.ToolCall{CallID: "2", Name: "iso_tenant_only", Arguments: `{"command":"x"}`}).Output; !strings.Contains(got, "unknown tool") {
+		t.Errorf("tenant-b calling tenant-a tool = %q, want unknown tool error", got)
+	}
+	if got := exA.Run(context.Background(), ai.ToolCall{CallID: "3", Name: "iso_preinstalled", Arguments: `{"command":"x"}`}).Output; got != "from-a-override" {
+		t.Errorf("tenant-a shadowed tool = %q, want %q", got, "from-a-override")
+	}
+	if got := exB.Run(context.Background(), ai.ToolCall{CallID: "4", Name: "iso_preinstalled", Arguments: `{"command":"x"}`}).Output; got != "from-pre" {
+		t.Errorf("tenant-b preinstalled tool = %q, want %q", got, "from-pre")
+	}
+}
+
+func TestEnabledFlag(t *testing.T) {
+	offPre := stubDef("disabled_preinstalled")
+	offPre.Enabled = false
+	offStub := stubTool{def: offPre, out: "should-not-run", args: make(chan string, 1)}
+	Register(offStub)
+
+	// Tenant C disables a preinstalled tool that stays enabled for others.
+	shared := stubDef("shared_preinstalled")
+	Register(stubTool{def: shared, out: "shared-ok", args: make(chan string, 1)})
+	disableForC := stubDef("shared_preinstalled")
+	disableForC.Visibility = VisibilityTenant
+	disableForC.TenantID = "tenant-c"
+	disableForC.Enabled = false
+	Register(stubTool{def: disableForC, out: "should-not-run", args: make(chan string, 1)})
+
+	if slices.Contains(Names(), "disabled_preinstalled") {
+		t.Error("disabled preinstalled tool appeared in Names()")
+	}
+	for _, def := range Definitions() {
+		if def.Name == "disabled_preinstalled" {
+			t.Error("disabled preinstalled tool appeared in Definitions()")
+		}
+	}
+	if def, ok := DefinitionOf("disabled_preinstalled"); !ok || def.Enabled || def.Visibility != VisibilityPreinstalled {
+		t.Errorf("DefinitionOf(disabled_preinstalled) = (%+v, %v), want preinstalled disabled", def, ok)
+	}
+	if slices.Contains(NamesForTenant("tenant-c"), "shared_preinstalled") {
+		t.Error("tenant-c disabled override still appeared in NamesForTenant")
+	}
+	if !slices.Contains(NamesForTenant("tenant-d"), "shared_preinstalled") {
+		t.Error("tenant-d lost access to shared_preinstalled")
+	}
+
+	b := bus.New()
+	defer b.Close()
+	exC := NewExecutor(b, "tenant-c", "agC")
+	exD := NewExecutor(b, "tenant-d", "agD")
+
+	if got := exC.Run(context.Background(), ai.ToolCall{CallID: "1", Name: "disabled_preinstalled", Arguments: `{}`}).Output; !strings.Contains(got, "disabled") {
+		t.Errorf("disabled preinstalled run = %q, want disabled error", got)
+	}
+	if got := exC.Run(context.Background(), ai.ToolCall{CallID: "2", Name: "shared_preinstalled", Arguments: `{"command":"x"}`}).Output; !strings.Contains(got, "disabled") {
+		t.Errorf("tenant-c disabled override run = %q, want disabled error", got)
+	}
+	if got := exD.Run(context.Background(), ai.ToolCall{CallID: "3", Name: "shared_preinstalled", Arguments: `{"command":"x"}`}).Output; got != "shared-ok" {
+		t.Errorf("tenant-d shared tool run = %q, want %q", got, "shared-ok")
+	}
+	select {
+	case got := <-offStub.args:
+		t.Errorf("disabled tool executed with args %s", got)
+	default:
+	}
+}
+
+func TestRegisterVisibilityValidation(t *testing.T) {
+	cases := []struct {
+		label string
+		def   Definition
+	}{
+		{
+			label: "empty visibility",
+			def:   Definition{Tool: stubDef("v_empty").Tool, Enabled: true},
+		},
+		{
+			label: "unknown visibility",
+			def:   Definition{Tool: stubDef("v_bad").Tool, Visibility: "global", Enabled: true},
+		},
+		{
+			label: "preinstalled with tenantID",
+			def:   Definition{Tool: stubDef("v_pre_tid").Tool, Visibility: VisibilityPreinstalled, TenantID: "t1", Enabled: true},
+		},
+		{
+			label: "tenant without tenantID",
+			def:   Definition{Tool: stubDef("v_no_tid").Tool, Visibility: VisibilityTenant, Enabled: true},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("Register(%s) did not panic", tc.label)
+				}
+			}()
+			Register(stubTool{def: tc.def})
+		})
 	}
 }
