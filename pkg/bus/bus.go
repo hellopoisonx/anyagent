@@ -1,10 +1,12 @@
-// Package bus provides a generic in-process publish/subscribe event bus.
+// Package bus provides a generic multi-tenant publish/subscribe event bus
+// supporting both in-process execution and Connect-Go gRPC Server-Client (SC)
+// remoting across tenant sandboxes (e.g. per-tenant gVisor containers).
 //
 // Delivery is asynchronous: Publish marshals the payload, assigns the next
 // sequence number and enqueues onto the AgentID's serial queue (strict FIFO
 // per agent, parallel across agents); handlers run on queue worker
 // goroutines. A single faulty handler never affects other subscribers or the
-// bus. Buses are physically isolated per tenant via Manager.
+// bus. Buses are isolated per tenant via Manager or server-pinned gRPC streams.
 package bus
 
 import (
@@ -54,21 +56,28 @@ type rawEvent struct {
 // not handler execution.
 type Handler[T any] func(ctx context.Context, e Event[T]) error
 
-// Bus is one isolated publish/subscribe instance. Create with New; safe for
-// concurrent use.
-type Bus struct {
-	d *dispatcher
+type transport interface {
+	publish(ctx context.Context, typ Type, agentID, traceID string, payload json.RawMessage) (uint64, error)
+	subscribe(pattern string, fn func(rawEvent) error) func()
+	addCloseHook(fn func()) func()
+	close() error
 }
 
-// New creates a running Bus.
-func New() *Bus { return &Bus{d: newDispatcher()} }
+// Bus is one isolated publish/subscribe instance. Create with New (in-process)
+// or NewClientBus / DialTenant (remote gRPC); safe for concurrent use.
+type Bus struct {
+	t transport
+}
+
+// New creates a running in-process Bus.
+func New() *Bus { return &Bus{t: newDispatcher()} }
 
 // Close stops the bus: all queues are closed, workers drain pending events
 // and exit. Idempotent; always returns nil. Publish after Close returns
 // ErrClosed. A Publish blocked on a full queue must complete or its context
 // be cancelled before Close can proceed.
-func (b *Bus) Close() error      { return b.d.close() }
-func (b *Bus) OnClose(fn func()) { b.d.addCloseHook(fn) }
+func (b *Bus) Close() error      { return b.t.close() }
+func (b *Bus) OnClose(fn func()) { _ = b.t.addCloseHook(fn) }
 
 // Publish marshals payload (a marshal failure is returned without
 // enqueueing), assigns the next per-bus sequence number and enqueues onto
@@ -80,7 +89,7 @@ func Publish[T any](b *Bus, ctx context.Context, typ Type, agentID string, paylo
 	if err != nil {
 		return 0, fmt.Errorf("bus: marshal payload for %q: %w", typ, err)
 	}
-	return b.d.publish(ctx, typ, agentID, data)
+	return b.t.publish(ctx, typ, agentID, traceFrom(ctx), data)
 }
 
 // Subscribe registers h for events matching pattern: an exact Type string,
@@ -110,7 +119,7 @@ func Subscribe[T any](b *Bus, pattern string, h Handler[T]) func() {
 			Payload: p,
 		})
 	}
-	return b.d.subscribe(pattern, fn)
+	return b.t.subscribe(pattern, fn)
 }
 
 type traceIDKey struct{}

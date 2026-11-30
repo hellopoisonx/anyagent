@@ -6,6 +6,8 @@
 // Environment:
 //
 //	ANYAGENT_ADDR            listen address (default ":8080")
+//	ANYAGENT_BUS_LISTEN      optional gRPC bus server listen address (e.g. ":9090" or "unix:///run/anyagent/bus.sock")
+//	ANYAGENT_BUS_ADDR        optional remote gRPC bus server address (mutually exclusive with ANYAGENT_BUS_LISTEN)
 //	ANYAGENT_ETCD_ENDPOINTS  comma-separated etcd endpoints (default "localhost:2379")
 //	ANYAGENT_ETCD_PREFIX     etcd key prefix (default config.DefaultPrefix)
 //	ANYAGENT_ETCD_INTERVAL   config watcher poll interval (default "5s")
@@ -48,8 +50,39 @@ func main() {
 		log.Fatal("parse ANYAGENT_ETCD_INTERVAL", zap.Error(err))
 	}
 
-	buses := bus.NewManager()
+	busListen := env("ANYAGENT_BUS_LISTEN", "")
+	busRemote := env("ANYAGENT_BUS_ADDR", "")
+	if busListen != "" && busRemote != "" {
+		log.Fatal("ANYAGENT_BUS_LISTEN and ANYAGENT_BUS_ADDR are mutually exclusive")
+	}
+
+	var buses *bus.Manager
+	if busRemote != "" {
+		buses, err = bus.DialRemoteManager(busRemote)
+		if err != nil {
+			log.Fatal("bus remote manager", zap.Error(err))
+		}
+		log.Info("anyagent connected to remote gRPC bus", zap.String("target", busRemote))
+	} else {
+		buses = bus.NewManager()
+	}
 	defer buses.Close()
+
+	errCh := make(chan error, 2)
+	var busHTTPSrv *http.Server
+	if busListen != "" {
+		ln, err := bus.Listen(busListen)
+		if err != nil {
+			log.Fatal("bus gRPC listen", zap.String("addr", busListen), zap.Error(err))
+		}
+		busHTTPSrv = bus.NewServer(buses).HTTPServer(busListen)
+		go func() {
+			if err := busHTTPSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+		log.Info("bus gRPC server listening", zap.String("addr", busListen))
+	}
 
 	// Per-tenant config over etcd; the etcd client is lazy, so construction
 	// only validates options. Watchers are closed on shutdown.
@@ -68,7 +101,6 @@ func main() {
 		Addr:    env("ANYAGENT_ADDR", ":8080"),
 		Handler: web.New(buses).Routes(),
 	}
-	errCh := make(chan error, 1)
 	go func() {
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
@@ -80,7 +112,7 @@ func main() {
 	defer stop()
 	select {
 	case err := <-errCh:
-		log.Fatal("http server", zap.Error(err))
+		log.Fatal("server error", zap.Error(err))
 	case <-ctx.Done():
 	}
 
@@ -88,5 +120,12 @@ func main() {
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		log.Error("http shutdown", zap.Error(err))
+	}
+	cfg.Close()
+	_ = buses.Close()
+	if busHTTPSrv != nil {
+		if err := busHTTPSrv.Shutdown(shutdownCtx); err != nil {
+			log.Error("bus gRPC shutdown", zap.Error(err))
+		}
 	}
 }

@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **事件总线 Connect-Go gRPC SC 架构 (`pkg/bus`, `cmd/anyagent`)**：
+  - 新增 `pkg/bus/buspb/bus.proto` 及 `buspb`/`buspbconnect` 生成代码，基于 `connectrpc.com/connect`（`connect.WithGRPC()` 标准 gRPC 线协议 + HTTP/2 `h2c`）暴露 `Publish`、`Stream`、`CloseTenant` RPC。
+  - `pkg/bus` 抽离内部 `transport` 接口，保持既有进程内 `*Bus`/`*Manager` 语义不变；新增 `Server`（`NewServer`、`Listen`、`WithPinnedTenant`、`WithTenantAuthorizer`，支持 TCP 与每租户 gVisor 容器专属 Unix Domain Socket 租户绑定隔离）与客户端（`DialTenant`、`NewClientBus`、`DialRemoteManager`、`NewRemoteManager`，通过 `Stream` `SubAck` 就绪屏障与单流本地按 `AgentID` FIFO 派发消除竞态与重入死锁，并透传 `OnClose` 钩子）。
+  - `cmd/anyagent` 新增可选环境变量 `ANYAGENT_BUS_LISTEN` 与 `ANYAGENT_BUS_ADDR`。
 - **通用资源链接抽象与注册表 (`pkg/resource`)**：
   - 实现 `<type>://<path>` URI 解析与格式化（`Parse`、`IsLink`、`Format`），支持 `Query`/`Fragment` 拆分与类型小写归一化。
   - 提供 `Resolver`、`Writer` 接口与并发安全 `Registry`（`init()` 自注册、`ErrInvalidLink`/`ErrUnknownType`/`ErrReadOnly` 哨兵错误）及全局门面函数。

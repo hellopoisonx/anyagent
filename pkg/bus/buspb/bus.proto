@@ -1,0 +1,68 @@
+syntax = "proto3";
+
+package anyagent.bus.v1;
+
+option go_package = "anyagent/pkg/bus/buspb;buspb";
+
+// BusService exposes a multi-tenant event bus over gRPC for isolated tenant
+// runtimes (e.g. per-tenant gVisor containers).
+service BusService {
+  // Publish enqueues an event onto the tenant's bus and returns the assigned
+  // monotonic per-tenant sequence number.
+  rpc Publish(PublishRequest) returns (PublishResponse);
+
+  // Stream multiplexes subscription updates (with ACK readiness barriers) and
+  // ordered event delivery for one tenant over a single HTTP/2 stream.
+  rpc Stream(stream StreamRequest) returns (stream StreamResponse);
+
+  // CloseTenant closes and removes a tenant's bus on the server.
+  rpc CloseTenant(CloseTenantRequest) returns (CloseTenantResponse);
+}
+
+message WireEvent {
+  uint64 seq = 1;
+  string type = 2;
+  string agent_id = 3;
+  string trace_id = 4;
+  int64 time_unix_nano = 5;
+  bytes payload = 6;
+}
+
+message PublishRequest {
+  string tenant_id = 1;
+  string type = 2;
+  string agent_id = 3;
+  string trace_id = 4;
+  bytes payload = 5;
+}
+
+message PublishResponse {
+  uint64 seq = 1;
+}
+
+enum SubAction {
+  SUB_ACTION_UNSPECIFIED = 0;
+  SUB_ACTION_ADD = 1;
+  SUB_ACTION_REMOVE = 2;
+}
+
+message StreamRequest {
+  string tenant_id = 1;
+  uint64 req_id = 2;
+  SubAction action = 3;
+  string pattern = 4;
+}
+
+message StreamResponse {
+  oneof frame {
+    uint64 ack_req_id = 1;
+    WireEvent event = 2;
+    bool bus_closed = 3;
+  }
+}
+
+message CloseTenantRequest {
+  string tenant_id = 1;
+}
+
+message CloseTenantResponse {}
