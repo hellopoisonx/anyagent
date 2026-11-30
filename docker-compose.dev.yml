@@ -42,6 +42,20 @@ services:
       timeout: 3s
       retries: 12
 
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    command: ["server", "-dir=/data", "-filer", "-filer.port=8888"]
+    ports:
+      - "127.0.0.1:8888:8888"
+      - "127.0.0.1:9333:9333"
+    volumes:
+      - seaweedfs-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9333/cluster/status"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
   anyagent:
     build: .
     image: anyagent:dev
@@ -50,12 +64,15 @@ services:
       ANYAGENT_ETCD_ENDPOINTS: etcd:2379
       ANYAGENT_ETCD_PREFIX: /anyagent/config
       ANYAGENT_ETCD_INTERVAL: 5s
+      ANYAGENT_SEAWEEDFS_FILER_URL: http://seaweedfs:8888
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
       etcd:
         condition: service_healthy
       postgres:
+        condition: service_healthy
+      seaweedfs:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/agents"]
@@ -66,3 +83,4 @@ services:
 volumes:
   etcd-data:
   postgres-data:
+  seaweedfs-data:

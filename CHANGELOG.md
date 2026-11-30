@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **租户级 Kubernetes `agent-sandbox` (gVisor `runsc`) 隔离与总线桥接 (`pkg/sandbox`, `pkg/worker`, `cmd/anyagent-worker`, `deploy/k8s`)**：
+  - 新增 `pkg/worker` 与独立守护进程 `cmd/anyagent-worker`，承接原 `pkg/web` 中的会话生命周期、单会话并发运行互斥锁（`409 Conflict`）、`loop.Loop` 编排与工具审批门控，支持在每个租户专属的 gVisor 沙箱容器内以 `bus.WithPinnedTenant` 暴露 HTTP/2 (`h2c`) gRPC `BusService` 与 `/healthz` 探针。
+  - 新增 `pkg/sandbox`：按租户动态编排 `agents.x-k8s.io/v1beta1` `Sandbox` CRD，固定 `spec.podTemplate.spec.runtimeClassName: "gvisor"`（`runsc`），提供冷启动出站事件缓冲、无环双向总线桥接（`web.*`/`config.*` → Sandbox，`web.reply`/`web.run.frame`/`checkpoint.*` ← Sandbox）及退场时自动销毁 `Sandbox`。
+  - 新增 `deploy/k8s/` 部署清单（`RuntimeClass` `gvisor`、`SandboxTemplate`、控制面 RBAC 与 `SeaweedFS` 服务），更新 `Dockerfile` 与 `docker-compose.dev.yml`。
+- **每上下文事件异步 gVisor Checkpoint 与 SeaweedFS 存储 (`pkg/ctxmgr`, `pkg/checkpoint`, `cmd/anyagent-node-agent`)**：
+  - `pkg/ctxmgr.Track` 在每次提交新 `Checkpoint` 节点后非阻塞异步发布 `checkpoint.context_updated`（`EventContextCheckpointed`）。
+  - 新增 `pkg/checkpoint` 与节点代理守护进程 `cmd/anyagent-node-agent`（`DaemonSet`）：控制面通过 `NodeClient` 按 Pod 所在节点路由 dump/restore/stage，由目标节点本地执行 `runsc checkpoint --image-path=<unique-dir> --leave-running --exclude-committed-zero-pages`，同步打包 `memory/`、`/workspace` 与容器 overlayfs `rootfs/` 上层变更并通过 `io.Pipe` 直传 SeaweedFS Filer（含 `latest.json` 清单）。
+  - 恢复路径同时支持 `containerd-shim-runsc-v1` 启动前恢复（预选健康节点调用 `/v1/stage` 并为替换 `Sandbox` 注入 `dev.gvisor.internal.restore.host-image-path` 与已还原 `/workspace` `hostPath`）及节点侧 OCI bundle 替换恢复（自动发现 `config.json`、`state`/`kill`/`delete`/`create`/`restore --background=false`）。
+  - `deploy/k8s/controlplane-and-seaweedfs.yaml` 将 `seaweedfs` 升级为带 `PersistentVolumeClaim` 的 `StatefulSet`，移除控制面单机 `hostPath`，新增 `anyagent-node-agent` `DaemonSet`。
 - **事件总线 Connect-Go gRPC SC 架构 (`pkg/bus`, `cmd/anyagent`)**：
   - 新增 `pkg/bus/buspb/bus.proto` 及 `buspb`/`buspbconnect` 生成代码，基于 `connectrpc.com/connect`（`connect.WithGRPC()` 标准 gRPC 线协议 + HTTP/2 `h2c`）暴露 `Publish`、`Stream`、`CloseTenant` RPC。
   - `pkg/bus` 抽离内部 `transport` 接口，保持既有进程内 `*Bus`/`*Manager` 语义不变；新增 `Server`（`NewServer`、`Listen`、`WithPinnedTenant`、`WithTenantAuthorizer`，支持 TCP 与每租户 gVisor 容器专属 Unix Domain Socket 租户绑定隔离）与客户端（`DialTenant`、`NewClientBus`、`DialRemoteManager`、`NewRemoteManager`，通过 `Stream` `SubAck` 就绪屏障与单流本地按 `AgentID` FIFO 派发消除竞态与重入死锁，并透传 `OnClose` 钩子）。
@@ -52,6 +61,9 @@ All notable changes to this project will be documented in this file.
   - 测试覆盖：[pkg/tools/exec_test.go](pkg/tools/exec_test.go) 新增 `TestVisibilityAndTenantIsolation`、`TestEnabledFlag`、`TestRegisterVisibilityValidation`；[pkg/tools/meta/permission_test.go](pkg/tools/meta/permission_test.go) 校验全部内置工具均为 `preinstalled` 且启用。
 
 ### Changed
+- **Web 层纯总线解耦 (`pkg/web`, `pkg/bus`)**：
+  - `pkg/bus` 新增租户生命周期钩子（`OnTenant`/`OnCloseTenant`/`Tenants`）与 `web.*` 请求/响应/流式帧协议（`Call`/`CallWithTrace`/`Reply`/`PublishRaw`）。
+  - 重构 `pkg/web` 使其仅依赖 `pkg/bus`（移除对 `pkg/loop`、`pkg/tools`、`pkg/ai` 等运行时包的直接引用），所有会话 CRUD、SSE 流式运行、断连取消与审批接口均通过租户总线事件驱动，彻底与后端 k8s gVisor worker 解耦。
 - **事件总线 (`pkg/bus`)**：新增 `WithBus`/`FromContext` 上下文透传与 `(*Bus).OnClose` 关闭钩子。
 - **工具执行与元工具 (`pkg/tools`, `pkg/tools/meta`)**：
   - `Executor` 注入 `bus` 与 `agentID`，异步执行改用 `context.WithoutCancel(ctx)` 保留工作区等上下文值，并在 `results.go` 维护任务清单状态流转。

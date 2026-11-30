@@ -43,6 +43,19 @@ const EventAssemble bus.Type = "ctxmgr.assemble"
 // trace ID.
 const EventContextAssembled bus.Type = "ctxmgr.assembled"
 
+// EventContextCheckpointed is published asynchronously whenever a Track
+// commits a new Checkpoint onto its chain. Background sandbox checkpointers
+// subscribe to snapshot gVisor containers without colliding with ctxmgr.*
+// command/query probes.
+const EventContextCheckpointed bus.Type = "checkpoint.context_updated"
+
+// ContextCheckpointed is the payload of EventContextCheckpointed.
+type ContextCheckpointed struct {
+	CheckpointID uint64 `json:"checkpointID"`
+	OpType       OpType `json:"opType"`
+	Head         bool   `json:"head"`
+}
+
 // System is the payload of the EventSystem command. The role is system by
 // construction, so only the content travels on the wire.
 type System struct {

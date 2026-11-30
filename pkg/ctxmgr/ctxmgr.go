@@ -14,6 +14,7 @@ package ctxmgr
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 
@@ -75,6 +76,10 @@ type Track struct {
 
 	pmu       sync.RWMutex
 	producers map[string]func(prev *Checkpoint) ai.Input // named inject producers (see RegisterProducer)
+
+	ckptMu   sync.Mutex
+	ckptQ    []ContextCheckpointed
+	ckptWake chan struct{}
 }
 
 type pendingNotification struct {
@@ -98,7 +103,15 @@ func NewTrack(b *bus.Bus, agentID string) *Track {
 	if b == nil || agentID == "" {
 		panic("ctxmgr: NewTrack: bus must be non-nil and agentID non-empty")
 	}
-	t := &Track{b: b, id: agentID, producers: map[string]func(prev *Checkpoint) ai.Input{}}
+	stopCh := make(chan struct{})
+	b.OnClose(func() { close(stopCh) })
+	t := &Track{
+		b:         b,
+		id:        agentID,
+		producers: map[string]func(prev *Checkpoint) ai.Input{},
+		ckptWake:  make(chan struct{}, 1),
+	}
+	go t.emitCheckpoints(stopCh)
 	bus.Subscribe(b, string(agent.EventUserInput), t.onUserInput)
 	bus.Subscribe(b, string(agent.EventOutOfBudget), t.onOutOfBudget)
 	bus.Subscribe(b, string(agent.EventInstructions), t.onInstructions)
@@ -143,6 +156,17 @@ func (t *Track) execLocked(op Op) {
 	t.tip = cp
 	t.n++
 	logs.L().Debug("complete context", zap.Any("ctx", foldChain(t.tip, true)))
+	t.ckptMu.Lock()
+	t.ckptQ = append(t.ckptQ, ContextCheckpointed{
+		CheckpointID: cp.ID,
+		OpType:       cp.OpType,
+		Head:         cp.Head,
+	})
+	t.ckptMu.Unlock()
+	select {
+	case t.ckptWake <- struct{}{}:
+	default:
+	}
 }
 
 // flushPending appends held-back async tool outcomes once the turn has
@@ -158,6 +182,34 @@ func (t *Track) flushPending() {
 		t.execLocked(item.op)
 	}
 	t.pending = nil
+}
+
+func (t *Track) emitCheckpoints(stopCh <-chan struct{}) {
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-t.ckptWake:
+			for {
+				t.ckptMu.Lock()
+				if len(t.ckptQ) == 0 {
+					t.ckptMu.Unlock()
+					break
+				}
+				ev := t.ckptQ[0]
+				t.ckptQ = t.ckptQ[1:]
+				t.ckptMu.Unlock()
+
+				if _, err := bus.Publish(t.b, context.Background(), EventContextCheckpointed, t.id, ev); err != nil {
+					if errors.Is(err, bus.ErrClosed) {
+						return
+					}
+					logs.Error("ctxmgr: checkpoint notification not published",
+						zap.String("agent", t.id), zap.Uint64("checkpoint", ev.CheckpointID), zap.Error(err))
+				}
+			}
+		}
+	}
 }
 
 // turnClosed reports whether tip allows async tool outcomes into the chain:

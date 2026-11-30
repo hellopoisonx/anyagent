@@ -35,6 +35,7 @@ import (
 	"anyagent/pkg/bus"
 	_ "anyagent/pkg/tools/meta" // register the real meta tools
 	"anyagent/pkg/web"
+	"anyagent/pkg/worker"
 )
 
 func fail(format string, args ...any) {
@@ -85,6 +86,7 @@ func makeNote() (path, content string) {
 // boot starts the real gin server over a real bus; close is returned.
 func boot() (api *httptest.Server, close func()) {
 	buses := bus.NewManager()
+	worker.AttachManager(buses)
 	api = httptest.NewServer(web.New(buses).Routes())
 	return api, func() {
 		api.Close()

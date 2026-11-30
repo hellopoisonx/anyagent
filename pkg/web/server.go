@@ -3,74 +3,57 @@
 //
 // Endpoints:
 //
-//	POST   /api/agents                      create a session (loop.Options from JSON)
+//	POST   /api/agents                      create a session
 //	GET    /api/agents                      list sessions
 //	GET    /api/agents/:id                  session detail (budget, audit size, approvals, config)
 //	PATCH  /api/agents/:id                  update mutable session settings (approvalMode)
 //	DELETE /api/agents/:id                  remove the session; closes the tenant bus
 //	                                        when it hosts no other session
-//	POST   /api/agents/:id/runs             {"input": …} → text/event-stream, one event
-//	                                        per loop.Event, ending with "done" or "error"
+//	POST   /api/agents/:id/runs             {"input": …} → text/event-stream, ending
+//	                                        with "done" or "error"
 //	GET    /api/agents/:id/approvals        list pending tool approval requests
 //	POST   /api/agents/:id/approvals/:callID approve or deny a pending tool call
 //
-// Adapters and meta tools register via blank imports in the binary's main
-// package (see pkg/loop). One cycle runs at a time per session; a second
-// concurrent POST run gets 409. Client disconnects cancel the in-flight
-// cycle through the request context.
+// Server interacts exclusively with pkg/bus (request/reply + stream events) and
+// holds no direct reference to loop, tools, or Kubernetes sandbox workers.
 package web
 
 import (
-	"encoding/json"
-	"errors"
+	"context"
 	"fmt"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
-	"anyagent/pkg/ai"
 	"anyagent/pkg/bus"
-	"anyagent/pkg/loop"
-	"anyagent/pkg/tools"
 )
 
-// Server is the gin HTTP surface over a set of agent sessions. Create with
-// New; mount with Routes.
+// Server is the gin HTTP surface decoupled over a multi-tenant bus.Manager.
 type Server struct {
 	buses  *bus.Manager
 	engine *gin.Engine
 
 	routesOnce sync.Once
 
-	mu       sync.Mutex
-	sessions map[string]*session
+	mu           sync.RWMutex
+	agentTenants map[string]string // session ID -> owning tenant ID
 }
 
-// session pairs a loop with its single-run slot and creation options for
-// the detail endpoint.
-type session struct {
-	loop   *loop.Loop
-	slot   chan struct{}
-	opts   loop.Options
-	tenant string
-}
-
-// New builds the server over buses. Session buses come from the same
-// manager, so config events and agent events share one bus per tenant.
+// New builds the HTTP server over buses.
 func New(buses *bus.Manager) *Server {
 	s := &Server{
-		buses:    buses,
-		engine:   gin.New(),
-		sessions: map[string]*session{},
+		buses:        buses,
+		engine:       gin.New(),
+		agentTenants: make(map[string]string),
 	}
 	s.engine.Use(gin.Recovery())
 	s.Routes()
 	return s
 }
 
-// Routes registers every endpoint; idempotent, the engine is ready to
-// mount right after New.
+// Routes registers every endpoint; idempotent, ready right after New.
 func (s *Server) Routes() *gin.Engine {
 	s.routesOnce.Do(s.registerRoutes)
 	return s.engine
@@ -88,93 +71,80 @@ func (s *Server) registerRoutes() {
 	api.POST("/agents/:id/approvals/:callID", s.resolveApproval)
 }
 
-// createAgentBody mirrors loop.Options for the wire; omits runtime-only
-// defaults the server fills in.
-type createAgentBody struct {
-	TenantID     string `json:"tenantID"`
-	Adapter      string `json:"adapter"`
-	Model        string `json:"model"`
-	APIKey       string `json:"apiKey"`
-	BaseURL      string `json:"baseURL"`
-	Effort       string `json:"effort"`
-	Role         string `json:"role"`
-	Style        string `json:"style"`
-	Workspace    string `json:"workspace"`
-	MaxTurns     int    `json:"maxTurns"`
-	ApprovalMode string `json:"approvalMode"`
-}
-
 func (s *Server) createAgent(c *gin.Context) {
-	var body createAgentBody
+	var body bus.SessionCreateRequest
 	if err := c.ShouldBindJSON(&body); err != nil {
 		jsonError(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	opts := loop.Options{
-		TenantID:     body.TenantID,
-		Adapter:      ai.AdapterID(body.Adapter),
-		Model:        body.Model,
-		APIKey:       body.APIKey,
-		BaseURL:      body.BaseURL,
-		Effort:       ai.Effort(body.Effort),
-		Role:         body.Role,
-		Style:        body.Style,
-		Workspace:    body.Workspace,
-		MaxTurns:     body.MaxTurns,
-		ApprovalMode: tools.ApprovalMode(body.ApprovalMode),
+	if body.TenantID == "" {
+		body.TenantID = "default"
 	}
-	if opts.TenantID == "" {
-		opts.TenantID = "default"
-	}
-	l, err := loop.New(s.buses.Bus(opts.TenantID), opts)
+	status, created, errMsg, err := bus.Call[bus.SessionCreateRequest, bus.SessionSummary](
+		c.Request.Context(), s.buses.Bus(body.TenantID), bus.EventSessionCreate, body,
+	)
 	if err != nil {
-		jsonError(c, http.StatusBadRequest, err.Error())
+		jsonError(c, status, err.Error())
 		return
 	}
-	sess := &session{loop: l, slot: make(chan struct{}, 1), opts: opts, tenant: opts.TenantID}
-	s.mu.Lock()
-	s.sessions[l.ID()] = sess
-	s.mu.Unlock()
-	c.JSON(http.StatusCreated, gin.H{"id": l.ID(), "tenantID": sess.tenant, "approvalMode": l.ApprovalMode()})
-}
-
-func (s *Server) listAgents(c *gin.Context) {
-	s.mu.Lock()
-	ids := make([]gin.H, 0, len(s.sessions))
-	for _, sess := range s.sessions {
-		ids = append(ids, agentSummary(sess))
-	}
-	s.mu.Unlock()
-	c.JSON(http.StatusOK, ids)
-}
-
-func (s *Server) getAgent(c *gin.Context) {
-	sess, ok := s.sessionByID(c.Param("id"))
-	if !ok {
-		jsonError(c, http.StatusNotFound, "unknown agent "+c.Param("id"))
+	if status != http.StatusCreated {
+		jsonError(c, status, errMsg)
 		return
 	}
-	ctx := sess.loop.Context()
-	c.JSON(http.StatusOK, gin.H{
-		"id":               sess.loop.ID(),
-		"tenantID":         sess.tenant,
-		"adapter":          sess.opts.Adapter,
-		"model":            sess.opts.Model,
-		"maxTurns":         sess.loop.MaxTurns(),
-		"approvalMode":     sess.loop.ApprovalMode(),
-		"pendingApprovals": sess.loop.PendingApprovals(),
-		"rememberedTools":  sess.loop.RememberedTools(),
-		"budget":           ctx.Budget,
-		"createdAt":        ctx.CreatedAt,
-		"updatedAt":        ctx.UpdatedAt,
-		"auditEntries":     len(ctx.Audit()),
+	s.rememberTenant(created.ID, created.TenantID)
+	c.JSON(http.StatusCreated, gin.H{
+		"id":           created.ID,
+		"tenantID":     created.TenantID,
+		"approvalMode": created.ApprovalMode,
 	})
 }
 
-func (s *Server) updateAgent(c *gin.Context) {
-	sess, ok := s.sessionByID(c.Param("id"))
+func (s *Server) listAgents(c *gin.Context) {
+	tenants := s.buses.Tenants()
+	out := make([]bus.SessionSummary, 0)
+	for _, tid := range tenants {
+		status, items, _, err := bus.Call[bus.SessionListRequest, []bus.SessionSummary](
+			c.Request.Context(), s.buses.Bus(tid), bus.EventSessionList, bus.SessionListRequest{},
+		)
+		if err == nil && status == http.StatusOK {
+			for _, item := range items {
+				s.rememberTenant(item.ID, item.TenantID)
+			}
+			out = append(out, items...)
+		}
+	}
+	c.JSON(http.StatusOK, out)
+}
+
+func (s *Server) getAgent(c *gin.Context) {
+	id := c.Param("id")
+	tenant, ok := s.resolveTenant(c.Request.Context(), id)
 	if !ok {
-		jsonError(c, http.StatusNotFound, "unknown agent "+c.Param("id"))
+		jsonError(c, http.StatusNotFound, "unknown agent "+id)
+		return
+	}
+	status, detail, errMsg, err := bus.Call[bus.SessionGetRequest, bus.SessionDetail](
+		c.Request.Context(), s.buses.Bus(tenant), bus.EventSessionGet, bus.SessionGetRequest{ID: id},
+	)
+	if err != nil {
+		jsonError(c, status, err.Error())
+		return
+	}
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			s.forgetTenant(id)
+		}
+		jsonError(c, status, errMsg)
+		return
+	}
+	c.JSON(http.StatusOK, detail)
+}
+
+func (s *Server) updateAgent(c *gin.Context) {
+	id := c.Param("id")
+	tenant, ok := s.resolveTenant(c.Request.Context(), id)
+	if !ok {
+		jsonError(c, http.StatusNotFound, "unknown agent "+id)
 		return
 	}
 	var body struct {
@@ -188,44 +158,54 @@ func (s *Server) updateAgent(c *gin.Context) {
 		jsonError(c, http.StatusBadRequest, "approvalMode must be non-empty")
 		return
 	}
-	if err := sess.loop.SetApprovalMode(tools.ApprovalMode(*body.ApprovalMode)); err != nil {
-		jsonError(c, http.StatusBadRequest, err.Error())
+	status, updated, errMsg, err := bus.Call[bus.SessionPatchRequest, bus.SessionPatchReply](
+		c.Request.Context(), s.buses.Bus(tenant), bus.EventSessionPatch, bus.SessionPatchRequest{
+			ID:           id,
+			ApprovalMode: body.ApprovalMode,
+		},
+	)
+	if err != nil {
+		jsonError(c, status, err.Error())
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"id": sess.loop.ID(), "approvalMode": sess.loop.ApprovalMode()})
+	if status != http.StatusOK {
+		jsonError(c, status, errMsg)
+		return
+	}
+	c.JSON(http.StatusOK, updated)
 }
 
 func (s *Server) deleteAgent(c *gin.Context) {
 	id := c.Param("id")
-	s.mu.Lock()
-	sess, ok := s.sessions[id]
+	tenant, ok := s.resolveTenant(c.Request.Context(), id)
 	if !ok {
-		s.mu.Unlock()
 		jsonError(c, http.StatusNotFound, "unknown agent "+id)
 		return
 	}
-	delete(s.sessions, id)
-	tenant := sess.tenant
-	remaining := 0
-	for _, other := range s.sessions {
-		if other.tenant == tenant {
-			remaining++
-		}
+	status, deleted, errMsg, err := bus.Call[bus.SessionDeleteRequest, bus.SessionDeleteReply](
+		c.Request.Context(), s.buses.Bus(tenant), bus.EventSessionDelete, bus.SessionDeleteRequest{ID: id},
+	)
+	if err != nil {
+		jsonError(c, status, err.Error())
+		return
 	}
-	s.mu.Unlock()
-	sess.loop.CancelApprovals("agent session deleted")
-	// The tenant bus dies only with its last session; closing it earlier
-	// would kill the tracks and executors of the surviving sessions.
-	if remaining == 0 {
+	s.forgetTenant(id)
+	if status != http.StatusOK {
+		jsonError(c, status, errMsg)
+		return
+	}
+	// Close the tenant bus (and tear down its sandbox) only when its last session dies.
+	if deleted.Remaining == 0 {
 		s.buses.CloseTenant(tenant)
 	}
 	c.Status(http.StatusNoContent)
 }
 
 func (s *Server) runAgent(c *gin.Context) {
-	sess, ok := s.sessionByID(c.Param("id"))
+	id := c.Param("id")
+	tenant, ok := s.resolveTenant(c.Request.Context(), id)
 	if !ok {
-		jsonError(c, http.StatusNotFound, "unknown agent "+c.Param("id"))
+		jsonError(c, http.StatusNotFound, "unknown agent "+id)
 		return
 	}
 	var body struct {
@@ -240,13 +220,37 @@ func (s *Server) runAgent(c *gin.Context) {
 		return
 	}
 
-	// One cycle at a time per session; the run holds the slot for its
-	// lifetime so session mutations and concurrent runs serialize.
-	select {
-	case sess.slot <- struct{}{}:
-		defer func() { <-sess.slot }()
-	default:
-		jsonError(c, http.StatusConflict, "agent is running a cycle")
+	tb := s.buses.Bus(tenant)
+	runID := bus.NewTraceID()
+	done := make(chan struct{})
+	frames := make(chan bus.RunFrame, 256)
+	unsub := bus.Subscribe[bus.RunFrame](tb, string(bus.EventRunFrame), func(_ context.Context, e bus.Event[bus.RunFrame]) error {
+		if e.TraceID != runID {
+			return nil
+		}
+		select {
+		case frames <- e.Payload:
+		case <-done:
+		}
+		return nil
+	})
+	defer func() {
+		close(done)
+		unsub()
+	}()
+
+	status, _, errMsg, err := bus.CallWithTrace[bus.RunStartRequest, bus.RunStartReply](
+		c.Request.Context(), tb, runID, bus.EventRunStart, bus.RunStartRequest{ID: id, Input: body.Input},
+	)
+	if err != nil {
+		if c.Request.Context().Err() != nil {
+			return
+		}
+		jsonError(c, status, err.Error())
+		return
+	}
+	if status != http.StatusOK {
+		jsonError(c, status, errMsg)
 		return
 	}
 
@@ -255,35 +259,57 @@ func (s *Server) runAgent(c *gin.Context) {
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.WriteHeaderNow()
 
-	emit := func(e loop.Event) {
-		data, err := json.Marshal(e)
-		if err != nil {
+	for {
+		select {
+		case frame := <-frames:
+			if len(frame.Data) > 0 {
+				fmt.Fprintf(c.Writer, "data: %s\n\n", frame.Data)
+				c.Writer.Flush()
+			}
+			if frame.EOF {
+				return
+			}
+		case <-c.Request.Context().Done():
+			cancelCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = bus.Publish(tb, bus.WithTrace(cancelCtx, runID), bus.EventRunCancel, bus.QueueWebControl, bus.RunCancelRequest{
+				ID:    id,
+				RunID: runID,
+			})
+			cancel()
 			return
 		}
-		fmt.Fprintf(c.Writer, "data: %s\n\n", data)
-		c.Writer.Flush()
-	}
-
-	if err := sess.loop.Run(c.Request.Context(), body.Input, emit); err != nil {
-		data, _ := json.Marshal(gin.H{"type": "error", "output": err.Error()})
-		fmt.Fprintf(c.Writer, "data: %s\n\n", data)
-		c.Writer.Flush()
 	}
 }
 
 func (s *Server) listApprovals(c *gin.Context) {
-	sess, ok := s.sessionByID(c.Param("id"))
+	id := c.Param("id")
+	tenant, ok := s.resolveTenant(c.Request.Context(), id)
 	if !ok {
-		jsonError(c, http.StatusNotFound, "unknown agent "+c.Param("id"))
+		jsonError(c, http.StatusNotFound, "unknown agent "+id)
 		return
 	}
-	c.JSON(http.StatusOK, sess.loop.PendingApprovals())
+	status, pending, errMsg, err := bus.Call[bus.ApprovalListRequest, []bus.ApprovalPending](
+		c.Request.Context(), s.buses.Bus(tenant), bus.EventApprovalList, bus.ApprovalListRequest{ID: id},
+	)
+	if err != nil {
+		jsonError(c, status, err.Error())
+		return
+	}
+	if status != http.StatusOK {
+		jsonError(c, status, errMsg)
+		return
+	}
+	if pending == nil {
+		pending = []bus.ApprovalPending{}
+	}
+	c.JSON(http.StatusOK, pending)
 }
 
 func (s *Server) resolveApproval(c *gin.Context) {
-	sess, ok := s.sessionByID(c.Param("id"))
+	id := c.Param("id")
+	tenant, ok := s.resolveTenant(c.Request.Context(), id)
 	if !ok {
-		jsonError(c, http.StatusNotFound, "unknown agent "+c.Param("id"))
+		jsonError(c, http.StatusNotFound, "unknown agent "+id)
 		return
 	}
 	var body struct {
@@ -299,35 +325,58 @@ func (s *Server) resolveApproval(c *gin.Context) {
 		jsonError(c, http.StatusBadRequest, "approved is required")
 		return
 	}
-	res, err := sess.loop.ResolveApproval(c.Param("callID"), tools.ApprovalDecision{
-		Approved: *body.Approved,
-		Remember: body.Remember,
-		Reason:   body.Reason,
-	})
+	status, res, errMsg, err := bus.Call[bus.ApprovalResolveRequest, bus.ApprovalVerdict](
+		c.Request.Context(), s.buses.Bus(tenant), bus.EventApprovalResolve, bus.ApprovalResolveRequest{
+			ID:       id,
+			CallID:   c.Param("callID"),
+			Approved: body.Approved,
+			Remember: body.Remember,
+			Reason:   body.Reason,
+		},
+	)
 	if err != nil {
-		if errors.Is(err, tools.ErrApprovalNotFound) {
-			jsonError(c, http.StatusNotFound, err.Error())
-			return
-		}
-		jsonError(c, http.StatusBadRequest, err.Error())
+		jsonError(c, status, err.Error())
+		return
+	}
+	if status != http.StatusOK {
+		jsonError(c, status, errMsg)
 		return
 	}
 	c.JSON(http.StatusOK, res)
 }
 
-func (s *Server) sessionByID(id string) (*session, bool) {
+func (s *Server) rememberTenant(agentID, tenantID string) {
+	if agentID == "" || tenantID == "" {
+		return
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	sess, ok := s.sessions[id]
-	return sess, ok
+	s.agentTenants[agentID] = tenantID
+	s.mu.Unlock()
 }
 
-func agentSummary(sess *session) gin.H {
-	return gin.H{
-		"id": sess.loop.ID(), "tenantID": sess.tenant,
-		"adapter": sess.opts.Adapter, "model": sess.opts.Model,
-		"approvalMode": sess.loop.ApprovalMode(),
+func (s *Server) forgetTenant(agentID string) {
+	s.mu.Lock()
+	delete(s.agentTenants, agentID)
+	s.mu.Unlock()
+}
+
+func (s *Server) resolveTenant(ctx context.Context, agentID string) (string, bool) {
+	s.mu.RLock()
+	tid, ok := s.agentTenants[agentID]
+	s.mu.RUnlock()
+	if ok {
+		return tid, true
 	}
+	for _, candidate := range s.buses.Tenants() {
+		status, detail, _, err := bus.Call[bus.SessionGetRequest, bus.SessionDetail](
+			ctx, s.buses.Bus(candidate), bus.EventSessionGet, bus.SessionGetRequest{ID: agentID},
+		)
+		if err == nil && status == http.StatusOK {
+			s.rememberTenant(agentID, detail.TenantID)
+			return detail.TenantID, true
+		}
+	}
+	return "", false
 }
 
 func jsonError(c *gin.Context, status int, msg string) {

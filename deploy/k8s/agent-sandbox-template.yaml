@@ -1,0 +1,49 @@
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: anyagent-tenant-gvisor
+  namespace: anyagent
+spec:
+  service: true
+  failedPodPolicy: Recreate
+  podTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: anyagent-worker
+    spec:
+      runtimeClassName: gvisor
+      automountServiceAccountToken: false
+      containers:
+        - name: worker
+          image: anyagent:latest
+          command: ["anyagent-worker"]
+          env:
+            - name: ANYAGENT_WORKER_LISTEN
+              value: ":9090"
+            - name: ANYAGENT_WORKSPACE
+              value: "/workspace"
+          ports:
+            - name: grpc-bus
+              containerPort: 9090
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 9090
+            periodSeconds: 2
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+      volumes:
+        - name: workspace
+          emptyDir: {}
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: anyagent-warm-pool
+  namespace: anyagent
+spec:
+  replicas: 2
+  sandboxTemplateRef:
+    name: anyagent-tenant-gvisor

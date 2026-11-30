@@ -92,6 +92,16 @@ func Publish[T any](b *Bus, ctx context.Context, typ Type, agentID string, paylo
 	return b.t.publish(ctx, typ, agentID, traceFrom(ctx), data)
 }
 
+// PublishRaw publishes pre-encoded JSON bytes onto agentID's queue, preserving
+// TraceID from ctx. Used by cross-sandbox bus bridges to forward events
+// without re-encoding payloads.
+func PublishRaw(b *Bus, ctx context.Context, typ Type, agentID string, payload json.RawMessage) (uint64, error) {
+	if len(payload) == 0 {
+		payload = json.RawMessage("null")
+	}
+	return b.t.publish(ctx, typ, agentID, traceFrom(ctx), payload)
+}
+
 // Subscribe registers h for events matching pattern: an exact Type string,
 // "*" for all, or a prefix wildcard like "agent.*" (trailing "*"). The
 // payload is json.Unmarshal-ed into T; a decode failure (a publish/subscribe

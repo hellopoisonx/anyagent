@@ -24,6 +24,7 @@ import (
 	"anyagent/pkg/bus"
 	_ "anyagent/pkg/tools/meta" // register the real meta tools
 	"anyagent/pkg/web"
+	"anyagent/pkg/worker"
 )
 
 func fail(format string, args ...any) {
@@ -49,13 +50,19 @@ func completed(output string) string {
 }
 
 func newFakeProvider(notePath, noteContent string) *httptest.Server {
-	reasoning, _ := json.Marshal(map[string]any{"type": "reasoning", "id": "rs", "summary": []any{},
-		"content": []any{map[string]any{"type": "reasoning_text", "text": "reading the note"}}})
+	reasoning, _ := json.Marshal(map[string]any{
+		"type": "reasoning", "id": "rs", "summary": []any{},
+		"content": []any{map[string]any{"type": "reasoning_text", "text": "reading the note"}},
+	})
 	args, _ := json.Marshal(map[string]string{"path": notePath})
-	call, _ := json.Marshal(map[string]any{"type": "function_call", "id": "fc", "call_id": "call_smoke",
-		"name": "read", "arguments": string(args), "status": "completed"})
-	msg, _ := json.Marshal([]map[string]any{{"type": "message", "id": "m", "role": "assistant", "status": "completed",
-		"content": []map[string]any{{"type": "output_text", "text": "note says: " + noteContent, "annotations": []any{}}}}})
+	call, _ := json.Marshal(map[string]any{
+		"type": "function_call", "id": "fc", "call_id": "call_smoke",
+		"name": "read", "arguments": string(args), "status": "completed",
+	})
+	msg, _ := json.Marshal([]map[string]any{{
+		"type": "message", "id": "m", "role": "assistant", "status": "completed",
+		"content": []map[string]any{{"type": "output_text", "text": "note says: " + noteContent, "annotations": []any{}}},
+	}})
 
 	requests := 0
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -96,6 +103,7 @@ func main() {
 
 	buses := bus.NewManager()
 	defer buses.Close()
+	worker.AttachManager(buses)
 	api := httptest.NewServer(web.New(buses).Routes())
 	defer api.Close()
 	client := &http.Client{Timeout: 30 * time.Second}

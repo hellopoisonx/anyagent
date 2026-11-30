@@ -29,6 +29,7 @@ type clientConfig struct {
 	controlTimeout time.Duration
 	connectOpts    []connect.ClientOption
 	httpClient     connect.HTTPClient
+	onDisconnect   func(error)
 }
 
 func resolveClientConfig(opts []ClientOption) clientConfig {
@@ -60,6 +61,12 @@ func WithConnectOptions(opts ...connect.ClientOption) ClientOption {
 // DialRemoteManager.
 func WithHTTPClient(hc connect.HTTPClient) ClientOption {
 	return func(c *clientConfig) { c.httpClient = hc }
+}
+
+// WithDisconnectHook registers a callback invoked once if the underlying
+// bidirectional gRPC stream terminates unexpectedly (before Close is called).
+func WithDisconnectHook(fn func(error)) ClientOption {
+	return func(c *clientConfig) { c.onDisconnect = fn }
 }
 
 // dialRPC constructs a BusServiceClient speaking the standard gRPC wire
@@ -122,7 +129,7 @@ func NewClientBus(rpc buspbconnect.BusServiceClient, tenantID string, opts ...Cl
 		panic("bus: NewClientBus: empty tenantID")
 	}
 	cfg := resolveClientConfig(opts)
-	return &Bus{t: newClientTransport(rpc, tenantID, cfg.controlTimeout)}
+	return &Bus{t: newClientTransport(rpc, tenantID, cfg.controlTimeout, cfg.onDisconnect)}
 }
 
 // DialTenant connects to a gRPC Bus Server (TCP or "unix:///path/to/bus.sock"),
@@ -138,7 +145,7 @@ func DialTenant(ctx context.Context, target, tenantID string, opts ...ClientOpti
 	if err != nil {
 		return nil, err
 	}
-	ct := newClientTransport(rpc, tenantID, cfg.controlTimeout)
+	ct := newClientTransport(rpc, tenantID, cfg.controlTimeout, cfg.onDisconnect)
 	if err := ct.ensureStream(ctx); err != nil {
 		_ = ct.close()
 		cleanup()
@@ -176,7 +183,7 @@ func newRemoteManagerWithCleanup(rpc buspbconnect.BusServiceClient, cfg clientCo
 	return &Manager{
 		buses: make(map[string]*Bus),
 		newBus: func(tenantID string) *Bus {
-			return &Bus{t: newClientTransport(rpc, tenantID, cfg.controlTimeout)}
+			return &Bus{t: newClientTransport(rpc, tenantID, cfg.controlTimeout, cfg.onDisconnect)}
 		},
 		closeTenant: func(tenantID string) {
 			ctx, cancel := context.WithTimeout(context.Background(), cfg.controlTimeout)
@@ -196,6 +203,7 @@ type clientTransport struct {
 	rpc            buspbconnect.BusServiceClient
 	tenantID       string
 	controlTimeout time.Duration
+	onDisconnect   func(error)
 
 	subs subTable
 
@@ -221,11 +229,12 @@ type clientTransport struct {
 	done   chan struct{}
 }
 
-func newClientTransport(rpc buspbconnect.BusServiceClient, tenantID string, controlTimeout time.Duration) *clientTransport {
+func newClientTransport(rpc buspbconnect.BusServiceClient, tenantID string, controlTimeout time.Duration, onDisconnect func(error)) *clientTransport {
 	return &clientTransport{
 		rpc:            rpc,
 		tenantID:       tenantID,
 		controlTimeout: controlTimeout,
+		onDisconnect:   onDisconnect,
 		patRefs:        make(map[string]int),
 		pendingAcks:    make(map[uint64]chan error),
 		queues:         make(map[string]*fifo[rawEvent]),
@@ -486,6 +495,9 @@ func (c *clientTransport) recvLoop(st *connect.BidiStreamForClient[buspb.StreamR
 		exitErr = ErrClosed
 	}
 	c.failAllAcks(exitErr)
+	if !c.isClosed() && c.onDisconnect != nil {
+		go c.onDisconnect(exitErr)
+	}
 }
 
 func (c *clientTransport) enqueueEvent(e rawEvent) {
