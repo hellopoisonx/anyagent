@@ -380,9 +380,9 @@ func TestRegisterProducerPanics(t *testing.T) {
 		producerName string
 		produce      func(*Checkpoint) ai.Input
 	}{
-		"empty name": {"", noop},
+		"empty name":  {"", noop},
 		"nil produce": {"p", nil},
-		"duplicate":  {"dup", noop},
+		"duplicate":   {"dup", noop},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := bus.New()
