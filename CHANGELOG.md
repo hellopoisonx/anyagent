@@ -7,13 +7,15 @@ All notable changes to this project will be documented in this file.
 ### Added
 - **租户级 Kubernetes `agent-sandbox` (gVisor `runsc`) 隔离与总线桥接 (`pkg/sandbox`, `pkg/worker`, `cmd/anyagent-worker`, `deploy/k8s`)**：
   - 新增 `pkg/worker` 与独立守护进程 `cmd/anyagent-worker`，承接原 `pkg/web` 中的会话生命周期、单会话并发运行互斥锁（`409 Conflict`）、`loop.Loop` 编排与工具审批门控，支持在每个租户专属的 gVisor 沙箱容器内以 `bus.WithPinnedTenant` 暴露 HTTP/2 (`h2c`) gRPC `BusService` 与 `/healthz` 探针。
-  - 新增 `pkg/sandbox`：按租户动态编排 `agents.x-k8s.io/v1beta1` `Sandbox` CRD，固定 `spec.podTemplate.spec.runtimeClassName: "gvisor"`（`runsc`），提供冷启动出站事件缓冲、无环双向总线桥接（`web.*`/`config.*` → Sandbox，`web.reply`/`web.run.frame`/`checkpoint.*` ← Sandbox）及退场时自动销毁 `Sandbox`。
-  - 新增 `deploy/k8s/` 部署清单（`RuntimeClass` `gvisor`、`SandboxTemplate`、控制面 RBAC 与 `SeaweedFS` 服务），更新 `Dockerfile` 与 `docker-compose.dev.yml`。
+  - 新增 `pkg/sandbox`：按租户动态编排 `agents.x-k8s.io/v1beta1` `Sandbox` CRD 及 `extensions.agents.x-k8s.io/v1beta1` `SandboxClaim`/`SandboxWarmPool` 预热池，固定 `spec.podTemplate.spec.runtimeClassName: "gvisor"`（`runsc`），提供冷启动出站事件缓冲、无环双向总线桥接（`web.*`/`config.*` → Sandbox，`web.reply`/`web.run.frame`/`checkpoint.*` ← Sandbox）及退场时自动销毁资源。
+  - 新增跨节点故障检测与自动恢复（`pkg/sandbox`）：实现沙箱状态机（`booting`/`running`/`node_lost`/`restoring`/`failed`/`closed`）与 `sandbox.state_changed` 事件，提供 `Status`/`Statuses`/`RecoverTenant` 与 `InspectSandbox`（探测 Node/Pod 就绪与替换）；节点故障或流意外断开时自动清理旧 Sandbox、跨健康节点重建并通过 `PrepareRestoreHook`/`RestoreHook` 恢复会话与总线桥接。
+  - 新增 `deploy/k8s/` 部署清单（`RuntimeClass` `gvisor`、`SandboxTemplate`、`SandboxWarmPool`、控制面 RBAC/`ClusterRole` 与 `SeaweedFS` 服务），更新 `Dockerfile`（新增打包 `anyagent-worker` 与 `anyagent-node-agent`）与 `docker-compose.dev.yml`（新增 `seaweedfs` 服务）。
 - **每上下文事件异步 gVisor Checkpoint 与 SeaweedFS 存储 (`pkg/ctxmgr`, `pkg/checkpoint`, `cmd/anyagent-node-agent`)**：
   - `pkg/ctxmgr.Track` 在每次提交新 `Checkpoint` 节点后非阻塞异步发布 `checkpoint.context_updated`（`EventContextCheckpointed`）。
-  - 新增 `pkg/checkpoint` 与节点代理守护进程 `cmd/anyagent-node-agent`（`DaemonSet`）：控制面通过 `NodeClient` 按 Pod 所在节点路由 dump/restore/stage，由目标节点本地执行 `runsc checkpoint --image-path=<unique-dir> --leave-running --exclude-committed-zero-pages`，同步打包 `memory/`、`/workspace` 与容器 overlayfs `rootfs/` 上层变更并通过 `io.Pipe` 直传 SeaweedFS Filer（含 `latest.json` 清单）。
+  - 新增 `pkg/checkpoint` 与节点代理守护进程 `cmd/anyagent-node-agent`（`DaemonSet`）：按租户单飞合并（single-flight）调度，控制面通过 `NodeClient` 按 Pod 所在节点路由 dump/restore/stage，由目标节点本地执行 `runsc checkpoint --image-path=<unique-dir> --leave-running --exclude-committed-zero-pages`，同步打包 `memory/`、`/workspace` 与容器 overlayfs `rootfs/` 上层变更并通过 `io.Pipe` 直传 SeaweedFS Filer（含 `latest.json` 清单），结算后发布 `checkpoint.stored`/`checkpoint.failed`/`checkpoint.restored`/`checkpoint.restore_failed` 事件。
   - 恢复路径同时支持 `containerd-shim-runsc-v1` 启动前恢复（预选健康节点调用 `/v1/stage` 并为替换 `Sandbox` 注入 `dev.gvisor.internal.restore.host-image-path` 与已还原 `/workspace` `hostPath`）及节点侧 OCI bundle 替换恢复（自动发现 `config.json`、`state`/`kill`/`delete`/`create`/`restore --background=false`）。
   - `deploy/k8s/controlplane-and-seaweedfs.yaml` 将 `seaweedfs` 升级为带 `PersistentVolumeClaim` 的 `StatefulSet`，移除控制面单机 `hostPath`，新增 `anyagent-node-agent` `DaemonSet`。
+  - 测试覆盖：新增 [pkg/sandbox/sandbox_test.go](pkg/sandbox/sandbox_test.go)、[pkg/sandbox/node_recovery_test.go](pkg/sandbox/node_recovery_test.go)、[pkg/checkpoint/checkpoint_test.go](pkg/checkpoint/checkpoint_test.go)、[pkg/checkpoint/nodeagent_test.go](pkg/checkpoint/nodeagent_test.go)、[pkg/worker/worker_test.go](pkg/worker/worker_test.go)、[pkg/bus/protocol_test.go](pkg/bus/protocol_test.go) 与 [pkg/ctxmgr/checkpoint_event_test.go](pkg/ctxmgr/checkpoint_event_test.go)。
 - **事件总线 Connect-Go gRPC SC 架构 (`pkg/bus`, `cmd/anyagent`)**：
   - 新增 `pkg/bus/buspb/bus.proto` 及 `buspb`/`buspbconnect` 生成代码，基于 `connectrpc.com/connect`（`connect.WithGRPC()` 标准 gRPC 线协议 + HTTP/2 `h2c`）暴露 `Publish`、`Stream`、`CloseTenant` RPC。
   - `pkg/bus` 抽离内部 `transport` 接口，保持既有进程内 `*Bus`/`*Manager` 语义不变；新增 `Server`（`NewServer`、`Listen`、`WithPinnedTenant`、`WithTenantAuthorizer`，支持 TCP 与每租户 gVisor 容器专属 Unix Domain Socket 租户绑定隔离）与客户端（`DialTenant`、`NewClientBus`、`DialRemoteManager`、`NewRemoteManager`，通过 `Stream` `SubAck` 就绪屏障与单流本地按 `AgentID` FIFO 派发消除竞态与重入死锁，并透传 `OnClose` 钩子）。
@@ -62,8 +64,11 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - **Web 层纯总线解耦 (`pkg/web`, `pkg/bus`)**：
-  - `pkg/bus` 新增租户生命周期钩子（`OnTenant`/`OnCloseTenant`/`Tenants`）与 `web.*` 请求/响应/流式帧协议（`Call`/`CallWithTrace`/`Reply`/`PublishRaw`）。
+  - `pkg/bus` 新增租户生命周期钩子（`OnTenant`/`OnCloseTenant`/`SetDefaultTenantHook`/`Tenants`）、客户端断流回调（`WithDisconnectHook`）与 `web.*` 请求/响应/流式帧协议（`Call`/`CallWithTrace`/`Reply`/`PublishRaw`）。
   - 重构 `pkg/web` 使其仅依赖 `pkg/bus`（移除对 `pkg/loop`、`pkg/tools`、`pkg/ai` 等运行时包的直接引用），所有会话 CRUD、SSE 流式运行、断连取消与审批接口均通过租户总线事件驱动，彻底与后端 k8s gVisor worker 解耦。
+- **控制面入口与脚本适配 (`cmd/anyagent`, `scripts`, `cmd/tui`, `pkg/web`)**：
+  - `cmd/anyagent/main.go` 新增 `ANYAGENT_SANDBOX_MODE`（`local`/`k8s`/`none`）、`ANYAGENT_K8S_API_SERVER`/`ANYAGENT_K8S_NAMESPACE`/`ANYAGENT_K8S_WARM_POOL`、`ANYAGENT_WORKER_IMAGE`、`ANYAGENT_RUNTIME_CLASS`、`ANYAGENT_SEAWEEDFS_FILER_URL`/`ANYAGENT_SEAWEEDFS_PREFIX`、`ANYAGENT_NODE_AGENT_PORT`/`ANYAGENT_NODE_AGENT_TOKEN`、`ANYAGENT_RESTORE_STRATEGY` 与 `ANYAGENT_RUNSC_*`/`ANYAGENT_CONTAINER_ID` 环境变量，按模式装配本地 worker、k8s 沙箱编排与 checkpoint/restore 钩子。
+  - [scripts/smoke.go](scripts/smoke.go)、[scripts/e2e_deepseek/main.go](scripts/e2e_deepseek/main.go) 及新增的 [pkg/web/worker_test.go](pkg/web/worker_test.go)、[cmd/tui/worker_test.go](cmd/tui/worker_test.go) 适配纯总线架构，挂载 `worker.AttachManager(buses)`。
 - **事件总线 (`pkg/bus`)**：新增 `WithBus`/`FromContext` 上下文透传与 `(*Bus).OnClose` 关闭钩子。
 - **工具执行与元工具 (`pkg/tools`, `pkg/tools/meta`)**：
   - `Executor` 注入 `bus` 与 `agentID`，异步执行改用 `context.WithoutCancel(ctx)` 保留工作区等上下文值，并在 `results.go` 维护任务清单状态流转。
@@ -72,7 +77,7 @@ All notable changes to this project will be documented in this file.
   - `loop` 调用工具前注入 `resource.WithWorkspace`。
   - `ctxmgr.Track` 订阅 `agent.message` 与 `time.delivered`，并通过 `turnClosed`（兼容 `RoleAssistant` 与 `RoleNotification`）有序折叠到达消息。
   - `cmd/anyagent/main.go` 显式引入 `_ "anyagent/pkg/resource/builtin"` 触发内置提供方注册。
-- **会话注销 (`pkg/web`)**：`DELETE /api/agents/:id` 在关闭租户总线前调用 `loop.CancelApprovals`，拒绝挂起审批并解除其对运行循环的阻塞。
+- **会话注销 (`pkg/web` → `pkg/worker`)**：`DELETE /api/agents/:id` 在关闭租户总线前调用 `loop.CancelApprovals`，拒绝挂起审批并解除其对运行循环的阻塞（现已随 Web 层总线解耦迁入 `pkg/worker`）。
 - **工具接口、执行器与内置元工具 (`pkg/tools`, `pkg/tools/meta`)**：
   - `Tool.Definition()` 返回类型由 `ai.Tool` 改为 `Definition`；`Register` 在 `Visibility` 非法、`preinstalled` 设置 `TenantID` 或 `tenant` 缺少 `TenantID` 时 panic。
   - `Lookup`/`PermissionOf`/`Names`/`Definitions` 收窄为 `preinstalled` 视图；`NewExecutor(b, tenantID, agentID)` 绑定租户，`Executor.Run` 对跨租户不可见工具返回 `unknown tool`，对已禁用工具在参数校验与审批前返回 `tool "<name>" is disabled`。
