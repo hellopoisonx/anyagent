@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **内置 htmx Web 前端与会话历史/能力/Routine 能力 (`frontend`, `pkg/web`, `pkg/worker`, `pkg/bus`, `pkg/loop`, `pkg/ai`, `Dockerfile`)**：
+  - 新增 `frontend/`（`embed.go` 通过 `//go:embed templates/*.html static/*` 嵌入 `templates/{index,partials}.html` 与 `static/{htmx.min.js,app.css,app.js}`，零外部构建步骤），并更新 `Dockerfile` 复制 `frontend/`。
+  - `pkg/web` 新增 Web UI 与 htmx 片段路由（[pkg/web/ui.go](pkg/web/ui.go)：`/`、`/static/*`、`/ui/capabilities`、`/ui/agents`、`/ui/agents/:id/inspector`、`/ui/agents/:id`、`/ui/agents/:id/approvals/:callID`、`/ui/agents/:id/routines`）及 REST 接口（[pkg/web/server.go](pkg/web/server.go)：`GET /api/capabilities`、`GET /api/agents/:id/messages`、`GET`/`POST /api/agents/:id/routines`、`DELETE /api/agents/:id/routines/:routineID`、`POST /api/agents/:id/routines/:routineID/run`），继续保持 Web 层纯总线解耦。
+  - `pkg/bus/protocol.go` 新增 `web.session.history`、`web.session.capabilities`、`web.session.routine.{list,create,delete,run}` 协议类型（`HistoryMessage`/`HistoryToolCall`、`CapabilitiesReply`、`Routine` 等），并扩展 `SessionSummary`/`SessionDetail` 的 `role`/`workspace`/`lastMessage`/`updatedAt`/`running`/`routines` 字段。
+  - `pkg/worker` 实现会话历史投影（借助新增的 `loop.Loop.History()`）、租户能力聚合（借助新增的 `ai.Adapters()`）与会话级定时/手动 Routine 调度（`runRoutineTicker`，单运行槽位占用时跳过当次触发，会话注销/关闭时停止定时器）。
+  - 测试覆盖：新增 [pkg/web/ui_test.go](pkg/web/ui_test.go)（`TestUIEndToEndFragmentsAndStatic` 端到端验证页面、静态资源、能力、历史、审批与 Routine 片段）；[pkg/tools/meta/exec_test.go](pkg/tools/meta/exec_test.go) 新增 `TestBashDefaultsCwdToWorkspace` 校验 `bash` 默认工作目录回落至 `Workspace`。
 - **内建工具统一基于 `pkg/resource` URI 路由 (`pkg/resource`, `pkg/resource/builtin`, `pkg/tools/meta`)**：
   - `pkg/resource` 新增 `Normalize`（普通路径默认归一为指定 scheme，保留含 `?`/`#` 的普通路径）、`ErrUnsupported` 哨兵错误与可选能力接口 `Editor`、`Globber`、`Grepper`、`Execer` 及对应 `Edit`/`Glob`/`Grep`/`Exec` 路由方法。
   - `pkg/resource/builtin` 为 `file://` 补齐 `Edit`/`Glob`/`Grep`/`Exec` 后端（统一遵守 workspace 边界与 symlink 校验），并为 `manifest://`、`agent://` 增加 `Grep` 支持。

@@ -2,7 +2,10 @@
 // (adapter, model); adapters self-register on import.
 package ai
 
-import "context"
+import (
+	"context"
+	"sort"
+)
 
 // AdapterID names a provider adapter, e.g. "openai" or "deepseek".
 type AdapterID string
@@ -56,4 +59,14 @@ func Register(a Adapter) { registry[a.ID()] = a }
 func Lookup(id AdapterID) (Adapter, bool) {
 	a, ok := registry[id]
 	return a, ok
+}
+
+// Adapters returns every registered adapter sorted by ID.
+func Adapters() []Adapter {
+	out := make([]Adapter, 0, len(registry))
+	for _, a := range registry {
+		out = append(out, a)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID() < out[j].ID() })
+	return out
 }

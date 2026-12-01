@@ -29,6 +29,12 @@ const (
 	EventSessionGet      Type = "web.session.get"
 	EventSessionPatch    Type = "web.session.patch"
 	EventSessionDelete   Type = "web.session.delete"
+	EventSessionHistory  Type = "web.session.history"
+	EventCapabilities    Type = "web.session.capabilities"
+	EventRoutineList     Type = "web.session.routine.list"
+	EventRoutineCreate   Type = "web.session.routine.create"
+	EventRoutineDelete   Type = "web.session.routine.delete"
+	EventRoutineRun      Type = "web.session.routine.run"
 	EventRunStart        Type = "web.run.start"
 	EventRunFrame        Type = "web.run.frame"
 	EventRunCancel       Type = "web.run.cancel"
@@ -54,11 +60,16 @@ type SessionCreateRequest struct {
 
 // SessionSummary is the wire representation returned by create and list.
 type SessionSummary struct {
-	ID           string `json:"id"`
-	TenantID     string `json:"tenantID"`
-	Adapter      string `json:"adapter"`
-	Model        string `json:"model"`
-	ApprovalMode string `json:"approvalMode"`
+	ID           string    `json:"id"`
+	TenantID     string    `json:"tenantID"`
+	Role         string    `json:"role,omitempty"`
+	Adapter      string    `json:"adapter"`
+	Model        string    `json:"model"`
+	Workspace    string    `json:"workspace,omitempty"`
+	ApprovalMode string    `json:"approvalMode"`
+	LastMessage  string    `json:"lastMessage,omitempty"`
+	UpdatedAt    time.Time `json:"updatedAt,omitempty"`
+	Running      bool      `json:"running,omitempty"`
 }
 
 // ApprovalPending describes an unsettled tool approval prompt.
@@ -83,12 +94,16 @@ type ApprovalVerdict struct {
 type SessionDetail struct {
 	ID               string            `json:"id"`
 	TenantID         string            `json:"tenantID"`
+	Role             string            `json:"role,omitempty"`
 	Adapter          string            `json:"adapter"`
 	Model            string            `json:"model"`
+	Workspace        string            `json:"workspace,omitempty"`
 	MaxTurns         int               `json:"maxTurns"`
 	ApprovalMode     string            `json:"approvalMode"`
+	Running          bool              `json:"running,omitempty"`
 	PendingApprovals []ApprovalPending `json:"pendingApprovals"`
 	RememberedTools  map[string]bool   `json:"rememberedTools"`
+	Routines         []Routine         `json:"routines,omitempty"`
 	Budget           json.RawMessage   `json:"budget"`
 	CreatedAt        time.Time         `json:"createdAt"`
 	UpdatedAt        time.Time         `json:"updatedAt"`
@@ -160,6 +175,98 @@ type ApprovalResolveRequest struct {
 	Approved *bool  `json:"approved,omitempty"`
 	Remember bool   `json:"remember,omitempty"`
 	Reason   string `json:"reason,omitempty"`
+}
+
+// SessionHistoryRequest queries user-visible conversation messages for one session.
+type SessionHistoryRequest struct {
+	ID string `json:"id"`
+}
+
+// HistoryToolCall describes one tool invocation and its synchronous output.
+type HistoryToolCall struct {
+	CallID    string `json:"callID,omitempty"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments,omitempty"`
+	Output    string `json:"output,omitempty"`
+	HasOutput bool   `json:"hasOutput,omitempty"`
+}
+
+// HistoryMessage is one user, assistant, or notification entry reconstructed
+// from the session's checkpoint chain.
+type HistoryMessage struct {
+	Role      string            `json:"role"`
+	Text      string            `json:"text,omitempty"`
+	Reasoning string            `json:"reasoning,omitempty"`
+	Tools     []HistoryToolCall `json:"tools,omitempty"`
+}
+
+// SessionHistoryReply returns the session's conversation transcript.
+type SessionHistoryReply struct {
+	CreatedAt time.Time        `json:"createdAt"`
+	Running   bool             `json:"running,omitempty"`
+	Messages  []HistoryMessage `json:"messages"`
+}
+
+// CapabilitiesRequest queries registered tools, resources, and AI adapters.
+type CapabilitiesRequest struct {
+	TenantID string `json:"tenantID,omitempty"`
+}
+
+// CapabilityTool describes one enabled tool visible to a tenant.
+type CapabilityTool struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Permission  string `json:"permission,omitempty"`
+}
+
+// CapabilityAdapter describes one registered AI adapter and its model catalog.
+type CapabilityAdapter struct {
+	ID      string   `json:"id"`
+	BaseURL string   `json:"baseURL,omitempty"`
+	Models  []string `json:"models,omitempty"`
+}
+
+// CapabilitiesReply reports live backend runtime capabilities.
+type CapabilitiesReply struct {
+	Tools     []CapabilityTool    `json:"tools"`
+	Resources []string            `json:"resources"`
+	Adapters  []CapabilityAdapter `json:"adapters"`
+}
+
+// Routine describes a server-managed recurring or manual prompt trigger for one session.
+type Routine struct {
+	ID          string    `json:"id"`
+	Title       string    `json:"title"`
+	Prompt      string    `json:"prompt"`
+	IntervalSec int       `json:"intervalSec"`
+	CreatedAt   time.Time `json:"createdAt"`
+	LastRunAt   time.Time `json:"lastRunAt,omitempty"`
+	LastError   string    `json:"lastError,omitempty"`
+}
+
+// RoutineListRequest lists routines configured on one session.
+type RoutineListRequest struct {
+	ID string `json:"id"`
+}
+
+// RoutineCreateRequest creates a routine on one session.
+type RoutineCreateRequest struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Prompt      string `json:"prompt"`
+	IntervalSec int    `json:"intervalSec"`
+}
+
+// RoutineDeleteRequest deletes a routine from one session.
+type RoutineDeleteRequest struct {
+	ID        string `json:"id"`
+	RoutineID string `json:"routineID"`
+}
+
+// RoutineRunRequest triggers a routine immediately as a streamed run.
+type RoutineRunRequest struct {
+	ID        string `json:"id"`
+	RoutineID string `json:"routineID"`
 }
 
 // ReplyEnvelope wraps a TraceID-correlated worker response.

@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AnyAgent</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/htmx.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body class="app-body">
+  <div id="app-shell" class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar-left" aria-label="Bots">
+      <header class="pane-header sidebar-header">
+        <div class="window-dots" aria-hidden="true">
+          <span class="dot dot-red"></span>
+          <span class="dot dot-yellow"></span>
+          <span class="dot dot-green"></span>
+        </div>
+        <button type="button" id="btn-new-agent" class="icon-btn" title="New Bot" aria-label="New Bot">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+            <path d="M8 3.25v9.5M3.25 8h9.5"/>
+          </svg>
+        </button>
+      </header>
+
+      <div class="search-wrap">
+        <label class="search-box" aria-label="Search bots">
+          <svg class="search-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+            <circle cx="7" cy="7" r="4.5"/>
+            <path d="M10.5 10.5 14 14"/>
+          </svg>
+          <input
+            id="agent-search"
+            name="q"
+            type="search"
+            placeholder="Search"
+            autocomplete="off"
+            hx-get="/ui/agents"
+            hx-trigger="input changed delay:150ms, search"
+            hx-target="#agent-list"
+            hx-include="#active-agent-input"
+          >
+        </label>
+        <input id="active-agent-input" name="active" type="hidden" value="">
+      </div>
+
+      <nav
+        id="agent-list"
+        class="agent-list"
+        aria-label="Bot sessions"
+        hx-get="/ui/agents"
+        hx-trigger="load, agents-changed from:body"
+        hx-include="#agent-search, #active-agent-input"
+      >
+        <div class="list-empty">Loading bots…</div>
+      </nav>
+
+      <footer class="sidebar-footer">
+        <button type="button" id="btn-plugins" class="footer-row">
+          <span class="footer-icon" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6 2.5v3M10 2.5v3M4.5 5.5h7v2a3.5 3.5 0 0 1-7 0v-2ZM8 11v2.5"/>
+            </svg>
+          </span>
+          <span>Plugins</span>
+        </button>
+        <button type="button" id="btn-tenant" class="footer-row footer-profile" title="Default tenant">
+          <span class="profile-avatar" aria-hidden="true">A</span>
+          <span id="tenant-label" class="truncate">default</span>
+        </button>
+      </footer>
+    </aside>
+
+    <!-- Center Chat Pane -->
+    <main class="chat-pane">
+      <header class="pane-header chat-header">
+        <div class="chat-header-identity">
+          <span id="chat-header-avatar" class="avatar-slot avatar-sm" aria-hidden="true"></span>
+          <div class="chat-header-text">
+            <span id="chat-header-name" class="chat-header-name">New Bot</span>
+            <span id="chat-header-meta" class="chat-header-meta"></span>
+          </div>
+        </div>
+        <div class="chat-header-actions">
+          <button type="button" id="btn-delete-agent" class="icon-btn icon-btn-danger hidden" title="Delete Bot" aria-label="Delete Bot">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.6 8.5h4.8L11 4.5"/>
+            </svg>
+          </button>
+          <button type="button" id="btn-expand-inspector" class="icon-btn hidden" title="Show inspector" aria-label="Show inspector">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10.5 4 6.5 8l4 4M6.5 4 2.5 8l4 4"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <section id="chat-thread" class="chat-thread" aria-live="polite">
+        <div id="chat-empty-state" class="chat-empty-state">
+          <div class="empty-avatar-hero" aria-hidden="true">
+            <svg width="40" height="40" viewBox="0 0 36 36" fill="none">
+              <path d="M15.4 5.2c1.2-2.2 4-2.2 5.2 0l10.6 19.6c1.1 2.1-.4 4.7-2.8 4.7H7.6c-2.4 0-3.9-2.6-2.8-4.7L15.4 5.2Z" fill="#d9468f"/>
+              <circle cx="15" cy="21" r="1.7" fill="#180814"/>
+              <circle cx="21" cy="21" r="1.7" fill="#180814"/>
+            </svg>
+          </div>
+          <p class="empty-title">No bot selected</p>
+          <p class="empty-sub">Create a bot session or choose one from the sidebar to start chatting.</p>
+          <button type="button" id="btn-empty-create" class="pill-btn">Create Bot</button>
+        </div>
+      </section>
+
+      <footer class="composer-wrap">
+        <form id="composer-form" class="composer-bar">
+          <button type="button" id="btn-composer-plus" class="composer-plus" title="New Bot" aria-label="New Bot">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <path d="M8 3.25v9.5M3.25 8h9.5"/>
+            </svg>
+          </button>
+          <textarea
+            id="composer-input"
+            class="composer-input"
+            rows="1"
+            placeholder="Message New Bot"
+            aria-label="Message input"
+          ></textarea>
+          <button type="submit" id="btn-send" class="composer-send" title="Send message" aria-label="Send message">
+            <svg id="icon-send" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M8 12.5V3.5M4.25 7.25 8 3.5l3.75 3.75"/>
+            </svg>
+            <svg id="icon-stop" class="hidden" width="12" height="12" viewBox="0 0 12 12" fill="currentColor">
+              <rect x="2" y="2" width="8" height="8" rx="1.5"/>
+            </svg>
+          </button>
+        </form>
+      </footer>
+    </main>
+
+    <!-- Right Inspector Sidebar -->
+    <aside id="inspector-pane" class="sidebar-right" aria-label="Bot inspector">
+      <header class="pane-header inspector-header">
+        <div class="inspector-header-spacer"></div>
+        <div class="inspector-header-actions">
+          <button type="button" id="btn-toggle-settings" class="icon-btn" title="Bot settings" aria-label="Bot settings">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="8" cy="8" r="2.2"/>
+              <path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/>
+            </svg>
+          </button>
+          <button type="button" id="btn-collapse-inspector" class="icon-btn" title="Collapse inspector" aria-label="Collapse inspector">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5.5 4 9.5 8l-4 4M9.5 4l4 4-4 4"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <div id="inspector-body" class="inspector-body">
+        {{template "inspector_empty" .}}
+      </div>
+    </aside>
+  </div>
+
+  <!-- Create Bot Modal -->
+  <dialog id="create-agent-dialog" class="modal">
+    <form
+      id="create-agent-form"
+      class="modal-card"
+      hx-post="/ui/agents"
+      hx-target="#agent-list"
+      hx-swap="innerHTML"
+    >
+      <header class="modal-header">
+        <h2>New Bot</h2>
+        <button type="button" class="icon-btn" data-close-dialog="create-agent-dialog" aria-label="Close">✕</button>
+      </header>
+
+      <div id="create-agent-error" class="form-error hidden"></div>
+
+      <div class="form-grid">
+        <label class="field">
+          <span>Name / Role</span>
+          <input name="role" type="text" placeholder="New Bot">
+        </label>
+        <label class="field">
+          <span>Tenant</span>
+          <input id="form-tenant" name="tenantID" type="text" value="default" placeholder="default">
+        </label>
+        <label class="field field-full">
+          <span>Workspace <small>(optional; directory auto-created if missing)</small></span>
+          <input id="form-workspace" name="workspace" type="text" placeholder="./workspaces/my-bot or /tmp/agent-ws">
+        </label>
+        <label class="field">
+          <span>Adapter</span>
+          <select id="form-adapter" name="adapter">
+            <option value="deepseek">deepseek</option>
+            <option value="openai">openai</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Model</span>
+          <input id="form-model" name="model" type="text" list="model-suggestions" value="deepseek-flash" required placeholder="deepseek-flash">
+          <datalist id="model-suggestions"></datalist>
+        </label>
+        <label class="field field-full">
+          <span>Approval Mode</span>
+          <select name="approvalMode">
+            <option value="yolo">yolo (auto-approve all)</option>
+            <option value="write">write (ask on bash / exec)</option>
+            <option value="read_only">read_only (ask on writes &amp; exec)</option>
+            <option value="ask">ask (ask on every tool)</option>
+          </select>
+        </label>
+        <label class="field field-full">
+          <span>API Key <small>(optional if server env set)</small></span>
+          <input name="apiKey" type="password" autocomplete="off" placeholder="sk-...">
+        </label>
+        <label class="field field-full">
+          <span>Base URL <small>(optional)</small></span>
+          <input id="form-baseurl" name="baseURL" type="url" placeholder="https://api.deepseek.com">
+        </label>
+      </div>
+
+      <footer class="modal-footer">
+        <button type="button" class="pill-btn pill-btn-ghost" data-close-dialog="create-agent-dialog">Cancel</button>
+        <button type="submit" class="pill-btn pill-btn-primary">Create Bot</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Create Routine Modal -->
+  <dialog id="routine-dialog" class="modal">
+    <form id="routine-form" class="modal-card">
+      <header class="modal-header">
+        <h2>Create Routine</h2>
+        <button type="button" class="icon-btn" data-close-dialog="routine-dialog" aria-label="Close">✕</button>
+      </header>
+      <div id="routine-error" class="form-error hidden"></div>
+      <div class="form-grid">
+        <label class="field field-full">
+          <span>Title</span>
+          <input name="title" type="text" required placeholder="Check sandbox status">
+        </label>
+        <label class="field field-full">
+          <span>Prompt</span>
+          <textarea name="prompt" rows="3" required placeholder="Inspect workspace and summarize recent changes."></textarea>
+        </label>
+        <label class="field field-full">
+          <span>Schedule</span>
+          <select name="intervalSec">
+            <option value="0">Manual trigger</option>
+            <option value="60">Every 1 minute (server schedule)</option>
+            <option value="300">Every 5 minutes (server schedule)</option>
+            <option value="900">Every 15 minutes (server schedule)</option>
+          </select>
+        </label>
+      </div>
+      <footer class="modal-footer">
+        <button type="button" class="pill-btn pill-btn-ghost" data-close-dialog="routine-dialog">Cancel</button>
+        <button type="submit" class="pill-btn pill-btn-primary">Save Routine</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Plugins / Built-in Tools Modal -->
+  <dialog id="plugins-dialog" class="modal">
+    <div class="modal-card">
+      <header class="modal-header">
+        <h2>Plugins &amp; Capabilities</h2>
+        <button type="button" class="icon-btn" data-close-dialog="plugins-dialog" aria-label="Close">✕</button>
+      </header>
+      <div id="plugins-list" class="plugins-list">
+        <div class="list-empty">Loading capabilities…</div>
+      </div>
+      <footer class="modal-footer">
+        <button type="button" class="pill-btn" data-close-dialog="plugins-dialog">Done</button>
+      </footer>
+    </div>
+  </dialog>
+</body>
+</html>

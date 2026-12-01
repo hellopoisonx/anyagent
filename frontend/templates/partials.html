@@ -1,0 +1,235 @@
+{{define "agent_list"}}
+{{- if eq (len .Agents) 0}}
+<div class="list-empty">
+  {{- if .Query}}
+  No bots match “{{.Query}}”.
+  {{- else}}
+  No active bots yet. Click + to create one.
+  {{- end}}
+</div>
+{{- else}}
+{{- range .Agents}}
+<button
+  type="button"
+  class="agent-item{{if eq .ID $.ActiveID}} is-active{{end}}"
+  data-agent-id="{{.ID}}"
+  data-agent-name="{{.DisplayName}}"
+  data-agent-meta="{{.Adapter}} · {{.Model}}"
+  data-agent-tenant="{{.TenantID}}"
+  data-agent-mode="{{.ApprovalMode}}"
+  data-agent-workspace="{{.Workspace}}"
+  data-avatar-variant="{{.AvatarVariant}}"
+>
+  <span class="avatar-wrap">
+    <span class="avatar-slot" data-avatar-render="{{.AvatarVariant}}"></span>
+    <span class="status-dot{{if .Running}} is-running{{end}}" title="{{if .Running}}Running{{else}}Online{{end}}"></span>
+  </span>
+  <span class="agent-item-body">
+    <span class="agent-item-top">
+      <span class="agent-item-name truncate">{{.DisplayName}}</span>
+      <span class="agent-item-time">{{.TimeLabel}}</span>
+    </span>
+    <span class="agent-item-preview truncate">{{.Preview}}</span>
+  </span>
+</button>
+{{- end}}
+{{- end}}
+{{end}}
+
+{{define "inspector_empty"}}
+<div class="inspector-top">
+  <div class="screen-card">
+    <div class="screen-monitor-icon" aria-hidden="true">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2.5" y="4" width="19" height="13" rx="2"/>
+        <path d="M8.5 20h7M12 17v3"/>
+      </svg>
+    </div>
+  </div>
+  <div class="screen-caption">New Bot's screen</div>
+</div>
+
+<div class="inspector-bottom">
+  <div id="routines-container" class="routines-empty">
+    <p class="routines-desc">Routines are recurring tasks this Bot runs on a schedule.</p>
+    <button type="button" class="pill-btn" data-open-routine>Create Routine</button>
+  </div>
+</div>
+{{end}}
+
+{{define "inspector_detail"}}
+<div class="inspector-top">
+  <div class="screen-card is-live" data-inspector-agent="{{.Detail.ID}}">
+    <div class="screen-status-pill{{if .Detail.Running}} is-running{{end}}" id="screen-status-pill">{{if .Detail.Running}}Running{{else}}Idle{{end}}</div>
+    <div class="screen-monitor-icon" aria-hidden="true">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2.5" y="4" width="19" height="13" rx="2"/>
+        <path d="M8.5 20h7M12 17v3"/>
+      </svg>
+    </div>
+    <div class="screen-telemetry">
+      <span>{{.Detail.Adapter}} · {{.Detail.Model}}</span>
+      <span>{{.Detail.AuditEntries}} audit</span>
+    </div>
+  </div>
+  <div class="screen-caption">{{.DisplayName}}'s screen</div>
+  {{- if .Detail.Workspace}}
+  <div class="screen-workspace truncate" title="{{.Detail.Workspace}}"><code>{{.Detail.Workspace}}</code></div>
+  {{- end}}
+
+  <div id="inspector-settings" class="settings-panel{{if not .ShowSettings}} hidden{{end}}">
+    <div class="settings-row">
+      <label for="approval-mode-select">Approval</label>
+      <select
+        id="approval-mode-select"
+        name="approvalMode"
+        hx-patch="/ui/agents/{{.Detail.ID}}"
+        hx-trigger="change"
+        hx-target="#inspector-body"
+        hx-swap="innerHTML"
+      >
+        <option value="yolo"{{if eq .Detail.ApprovalMode "yolo"}} selected{{end}}>yolo</option>
+        <option value="write"{{if eq .Detail.ApprovalMode "write"}} selected{{end}}>write</option>
+        <option value="read_only"{{if eq .Detail.ApprovalMode "read_only"}} selected{{end}}>read_only</option>
+        <option value="ask"{{if eq .Detail.ApprovalMode "ask"}} selected{{end}}>ask</option>
+      </select>
+    </div>
+    <div class="settings-meta">
+      <div><span>Session</span><code>{{.Detail.ID}}</code></div>
+      <div><span>Tenant</span><code>{{.Detail.TenantID}}</code></div>
+      {{- if .Detail.Workspace}}
+      <div><span>Workspace</span><code title="{{.Detail.Workspace}}">{{.Detail.Workspace}}</code></div>
+      {{- end}}
+      <div><span>Max turns</span><code>{{.Detail.MaxTurns}}</code></div>
+      {{- if .BudgetSummary}}
+      <div><span>Budget</span><code>{{.BudgetSummary}}</code></div>
+      {{- end}}
+      {{- if gt (len .RememberedTools) 0}}
+      <div><span>Remembered</span><code>{{join .RememberedTools ", "}}</code></div>
+      {{- end}}
+    </div>
+  </div>
+
+  {{- if gt (len .Detail.PendingApprovals) 0}}
+  <div class="pending-approvals-box">
+    <div class="section-label">Pending Approvals ({{len .Detail.PendingApprovals}})</div>
+    {{- range .Detail.PendingApprovals}}
+    <div class="approval-card approval-card-compact" data-approval-call="{{.CallID}}">
+      <div class="approval-head">
+        <strong>{{.Name}}</strong>
+        <span class="perm-badge">{{.Permission}}</span>
+      </div>
+      <pre class="approval-args">{{.Arguments}}</pre>
+      <div class="approval-actions">
+        <button
+          type="button"
+          class="btn-approve"
+          hx-post="/ui/agents/{{$.Detail.ID}}/approvals/{{.CallID}}"
+          hx-vals='{"approved":"true"}'
+          hx-target="closest .approval-card"
+          hx-swap="outerHTML"
+        >Approve</button>
+        <button
+          type="button"
+          class="btn-approve-always"
+          hx-post="/ui/agents/{{$.Detail.ID}}/approvals/{{.CallID}}"
+          hx-vals='{"approved":"true","remember":"true"}'
+          hx-target="closest .approval-card"
+          hx-swap="outerHTML"
+        >Always</button>
+        <button
+          type="button"
+          class="btn-deny"
+          hx-post="/ui/agents/{{$.Detail.ID}}/approvals/{{.CallID}}"
+          hx-vals='{"approved":"false","reason":"denied in web ui"}'
+          hx-target="closest .approval-card"
+          hx-swap="outerHTML"
+        >Deny</button>
+      </div>
+    </div>
+    {{- end}}
+  </div>
+  {{- end}}
+</div>
+
+<div class="inspector-bottom">
+  {{template "routines_panel" .Routines}}
+</div>
+{{end}}
+
+{{define "routines_panel"}}
+{{- if eq (len .Routines) 0}}
+<div id="routines-container" class="routines-empty" data-routines-agent="{{.AgentID}}">
+  <p class="routines-desc">Routines are recurring tasks this Bot runs on a schedule.</p>
+  <button type="button" class="pill-btn" data-open-routine>Create Routine</button>
+</div>
+{{- else}}
+<div id="routines-container" class="routines-list" data-routines-agent="{{.AgentID}}">
+  <div class="section-label">Routines</div>
+  {{- range .Routines}}
+  <div class="routine-item" data-routine-id="{{.ID}}">
+    <div class="routine-info">
+      <div class="routine-title truncate">{{.Title}}</div>
+      <div class="routine-schedule">
+        {{formatInterval .IntervalSec}}
+        {{- if not .LastRunAt.IsZero}} · Last {{formatTime .LastRunAt}}{{end}}
+        {{- if .LastError}} · Error{{end}}
+      </div>
+    </div>
+    <div class="routine-btns">
+      <button
+        type="button"
+        class="icon-btn"
+        title="Run now"
+        data-run-routine="{{.ID}}"
+        data-routine-title="{{.Title}}"
+        data-routine-prompt="{{.Prompt}}"
+      >▶</button>
+      <button
+        type="button"
+        class="icon-btn icon-btn-danger"
+        title="Delete routine"
+        hx-delete="/ui/agents/{{$.AgentID}}/routines/{{.ID}}"
+        hx-target="#routines-container"
+        hx-swap="outerHTML"
+      >✕</button>
+    </div>
+  </div>
+  {{- end}}
+  <button type="button" class="pill-btn" data-open-routine>Create Routine</button>
+</div>
+{{- end}}
+{{end}}
+
+{{define "capabilities_list"}}
+<div class="plugin-row">
+  <strong>Tools ({{len .Tools}})</strong>
+  <span>
+    {{- if eq (len .Tools) 0}}none
+    {{- else}}{{- range $i, $t := .Tools}}{{if $i}} · {{end}}{{$t.Name}}{{if $t.Permission}} ({{$t.Permission}}){{end}}{{end}}{{end -}}
+  </span>
+</div>
+<div class="plugin-row">
+  <strong>Resources ({{len .Resources}})</strong>
+  <span>
+    {{- if eq (len .Resources) 0}}none
+    {{- else}}{{- range $i, $r := .Resources}}{{if $i}} · {{end}}{{$r}}://{{end}}{{end -}}
+  </span>
+</div>
+<div class="plugin-row">
+  <strong>Adapters ({{len .Adapters}})</strong>
+  <span>
+    {{- if eq (len .Adapters) 0}}none
+    {{- else}}{{- range $i, $a := .Adapters}}{{if $i}} · {{end}}{{$a.ID}}{{if gt (len $a.Models) 0}} [{{join $a.Models ", "}}]{{end}}{{end}}{{end -}}
+  </span>
+</div>
+{{end}}
+
+{{define "approval_resolved"}}
+<div class="approval-card is-settled{{if .Approved}} is-approved{{else}} is-denied{{end}}">
+  <div class="approval-head">
+    <strong>{{.Name}}</strong>
+    <span class="verdict-badge">{{if .Approved}}Approved{{if .Remember}} (remembered){{end}}{{else}}Denied{{end}}</span>
+  </div>
+</div>
+{{end}}

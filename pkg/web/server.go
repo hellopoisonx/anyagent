@@ -9,10 +9,16 @@
 //	PATCH  /api/agents/:id                  update mutable session settings (approvalMode)
 //	DELETE /api/agents/:id                  remove the session; closes the tenant bus
 //	                                        when it hosts no other session
-//	POST   /api/agents/:id/runs             {"input": …} → text/event-stream, ending
-//	                                        with "done" or "error"
-//	GET    /api/agents/:id/approvals        list pending tool approval requests
-//	POST   /api/agents/:id/approvals/:callID approve or deny a pending tool call
+//	POST   /api/agents/:id/runs                 {"input": …} → text/event-stream, ending
+//	                                            with "done" or "error"
+//	GET    /api/agents/:id/messages             conversation history from ctxmgr.Track
+//	GET    /api/agents/:id/approvals            list pending tool approval requests
+//	POST   /api/agents/:id/approvals/:callID    approve or deny a pending tool call
+//	GET    /api/agents/:id/routines             list server-managed routines
+//	POST   /api/agents/:id/routines             create a routine
+//	DELETE /api/agents/:id/routines/:routineID  delete a routine
+//	POST   /api/agents/:id/routines/:routineID/run  trigger a routine as SSE stream
+//	GET    /api/capabilities                    registered tools, resources, and AI adapters
 //
 // Server interacts exclusively with pkg/bus (request/reply + stream events) and
 // holds no direct reference to loop, tools, or Kubernetes sandbox workers.
@@ -22,6 +28,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -61,14 +68,21 @@ func (s *Server) Routes() *gin.Engine {
 
 func (s *Server) registerRoutes() {
 	api := s.engine.Group("/api")
+	api.GET("/capabilities", s.getCapabilities)
 	api.POST("/agents", s.createAgent)
 	api.GET("/agents", s.listAgents)
 	api.GET("/agents/:id", s.getAgent)
 	api.PATCH("/agents/:id", s.updateAgent)
 	api.DELETE("/agents/:id", s.deleteAgent)
+	api.GET("/agents/:id/messages", s.getAgentMessages)
 	api.POST("/agents/:id/runs", s.runAgent)
 	api.GET("/agents/:id/approvals", s.listApprovals)
 	api.POST("/agents/:id/approvals/:callID", s.resolveApproval)
+	api.GET("/agents/:id/routines", s.listRoutines)
+	api.POST("/agents/:id/routines", s.createRoutine)
+	api.DELETE("/agents/:id/routines/:routineID", s.deleteRoutine)
+	api.POST("/agents/:id/routines/:routineID/run", s.runRoutine)
+	s.registerUIRoutes()
 }
 
 func (s *Server) createAgent(c *gin.Context) {
@@ -92,28 +106,20 @@ func (s *Server) createAgent(c *gin.Context) {
 		return
 	}
 	s.rememberTenant(created.ID, created.TenantID)
-	c.JSON(http.StatusCreated, gin.H{
+	resp := gin.H{
 		"id":           created.ID,
 		"tenantID":     created.TenantID,
+		"role":         created.Role,
 		"approvalMode": created.ApprovalMode,
-	})
+	}
+	if created.Workspace != "" {
+		resp["workspace"] = created.Workspace
+	}
+	c.JSON(http.StatusCreated, resp)
 }
 
 func (s *Server) listAgents(c *gin.Context) {
-	tenants := s.buses.Tenants()
-	out := make([]bus.SessionSummary, 0)
-	for _, tid := range tenants {
-		status, items, _, err := bus.Call[bus.SessionListRequest, []bus.SessionSummary](
-			c.Request.Context(), s.buses.Bus(tid), bus.EventSessionList, bus.SessionListRequest{},
-		)
-		if err == nil && status == http.StatusOK {
-			for _, item := range items {
-				s.rememberTenant(item.ID, item.TenantID)
-			}
-			out = append(out, items...)
-		}
-	}
-	c.JSON(http.StatusOK, out)
+	c.JSON(http.StatusOK, s.collectAgents(c.Request.Context()))
 }
 
 func (s *Server) getAgent(c *gin.Context) {
@@ -201,6 +207,69 @@ func (s *Server) deleteAgent(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+func (s *Server) getCapabilities(c *gin.Context) {
+	tenantID := strings.TrimSpace(c.Query("tenantID"))
+	status, caps, errMsg, err := s.fetchCapabilities(c.Request.Context(), tenantID)
+	if err != nil {
+		jsonError(c, status, err.Error())
+		return
+	}
+	if status != http.StatusOK {
+		jsonError(c, status, errMsg)
+		return
+	}
+	c.JSON(http.StatusOK, caps)
+}
+
+func (s *Server) fetchCapabilities(ctx context.Context, tenantID string) (int, bus.CapabilitiesReply, string, error) {
+	if tenantID == "" {
+		tenantID = "default"
+	}
+	busTenant := tenantID
+	tenants := s.buses.Tenants()
+	if len(tenants) > 0 {
+		found := false
+		for _, t := range tenants {
+			if t == tenantID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			busTenant = tenants[0]
+		}
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return bus.Call[bus.CapabilitiesRequest, bus.CapabilitiesReply](
+		callCtx, s.buses.Bus(busTenant), bus.EventCapabilities, bus.CapabilitiesRequest{TenantID: tenantID},
+	)
+}
+
+func (s *Server) getAgentMessages(c *gin.Context) {
+	id := c.Param("id")
+	tenant, ok := s.resolveTenant(c.Request.Context(), id)
+	if !ok {
+		jsonError(c, http.StatusNotFound, "unknown agent "+id)
+		return
+	}
+	status, history, errMsg, err := bus.Call[bus.SessionHistoryRequest, bus.SessionHistoryReply](
+		c.Request.Context(), s.buses.Bus(tenant), bus.EventSessionHistory, bus.SessionHistoryRequest{ID: id},
+	)
+	if err != nil {
+		jsonError(c, status, err.Error())
+		return
+	}
+	if status != http.StatusOK {
+		jsonError(c, status, errMsg)
+		return
+	}
+	if history.Messages == nil {
+		history.Messages = []bus.HistoryMessage{}
+	}
+	c.JSON(http.StatusOK, history)
+}
+
 func (s *Server) runAgent(c *gin.Context) {
 	id := c.Param("id")
 	tenant, ok := s.resolveTenant(c.Request.Context(), id)
@@ -219,7 +288,15 @@ func (s *Server) runAgent(c *gin.Context) {
 		jsonError(c, http.StatusBadRequest, "input must be non-empty")
 		return
 	}
+	s.streamBusRun(c, tenant, id, func(tb *bus.Bus, runID string) (int, string, error) {
+		status, _, errMsg, err := bus.CallWithTrace[bus.RunStartRequest, bus.RunStartReply](
+			c.Request.Context(), tb, runID, bus.EventRunStart, bus.RunStartRequest{ID: id, Input: body.Input},
+		)
+		return status, errMsg, err
+	})
+}
 
+func (s *Server) streamBusRun(c *gin.Context, tenant, id string, start func(tb *bus.Bus, runID string) (int, string, error)) {
 	tb := s.buses.Bus(tenant)
 	runID := bus.NewTraceID()
 	done := make(chan struct{})
@@ -239,9 +316,7 @@ func (s *Server) runAgent(c *gin.Context) {
 		unsub()
 	}()
 
-	status, _, errMsg, err := bus.CallWithTrace[bus.RunStartRequest, bus.RunStartReply](
-		c.Request.Context(), tb, runID, bus.EventRunStart, bus.RunStartRequest{ID: id, Input: body.Input},
-	)
+	status, errMsg, err := start(tb, runID)
 	if err != nil {
 		if c.Request.Context().Err() != nil {
 			return
@@ -279,6 +354,108 @@ func (s *Server) runAgent(c *gin.Context) {
 			return
 		}
 	}
+}
+
+func (s *Server) listRoutines(c *gin.Context) {
+	id := c.Param("id")
+	tenant, ok := s.resolveTenant(c.Request.Context(), id)
+	if !ok {
+		jsonError(c, http.StatusNotFound, "unknown agent "+id)
+		return
+	}
+	status, list, errMsg, err := bus.Call[bus.RoutineListRequest, []bus.Routine](
+		c.Request.Context(), s.buses.Bus(tenant), bus.EventRoutineList, bus.RoutineListRequest{ID: id},
+	)
+	if err != nil {
+		jsonError(c, status, err.Error())
+		return
+	}
+	if status != http.StatusOK {
+		jsonError(c, status, errMsg)
+		return
+	}
+	if list == nil {
+		list = []bus.Routine{}
+	}
+	c.JSON(http.StatusOK, list)
+}
+
+func (s *Server) createRoutine(c *gin.Context) {
+	id := c.Param("id")
+	tenant, ok := s.resolveTenant(c.Request.Context(), id)
+	if !ok {
+		jsonError(c, http.StatusNotFound, "unknown agent "+id)
+		return
+	}
+	var body struct {
+		Title       string `json:"title"`
+		Prompt      string `json:"prompt"`
+		IntervalSec int    `json:"intervalSec"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		jsonError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	status, created, errMsg, err := bus.Call[bus.RoutineCreateRequest, bus.Routine](
+		c.Request.Context(), s.buses.Bus(tenant), bus.EventRoutineCreate, bus.RoutineCreateRequest{
+			ID:          id,
+			Title:       body.Title,
+			Prompt:      body.Prompt,
+			IntervalSec: body.IntervalSec,
+		},
+	)
+	if err != nil {
+		jsonError(c, status, err.Error())
+		return
+	}
+	if status != http.StatusCreated {
+		jsonError(c, status, errMsg)
+		return
+	}
+	c.JSON(http.StatusCreated, created)
+}
+
+func (s *Server) deleteRoutine(c *gin.Context) {
+	id := c.Param("id")
+	tenant, ok := s.resolveTenant(c.Request.Context(), id)
+	if !ok {
+		jsonError(c, http.StatusNotFound, "unknown agent "+id)
+		return
+	}
+	status, _, errMsg, err := bus.Call[bus.RoutineDeleteRequest, struct{}](
+		c.Request.Context(), s.buses.Bus(tenant), bus.EventRoutineDelete, bus.RoutineDeleteRequest{
+			ID:        id,
+			RoutineID: c.Param("routineID"),
+		},
+	)
+	if err != nil {
+		jsonError(c, status, err.Error())
+		return
+	}
+	if status != http.StatusOK {
+		jsonError(c, status, errMsg)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (s *Server) runRoutine(c *gin.Context) {
+	id := c.Param("id")
+	routineID := c.Param("routineID")
+	tenant, ok := s.resolveTenant(c.Request.Context(), id)
+	if !ok {
+		jsonError(c, http.StatusNotFound, "unknown agent "+id)
+		return
+	}
+	s.streamBusRun(c, tenant, id, func(tb *bus.Bus, runID string) (int, string, error) {
+		status, _, errMsg, err := bus.CallWithTrace[bus.RoutineRunRequest, bus.RunStartReply](
+			c.Request.Context(), tb, runID, bus.EventRoutineRun, bus.RoutineRunRequest{
+				ID:        id,
+				RoutineID: routineID,
+			},
+		)
+		return status, errMsg, err
+	})
 }
 
 func (s *Server) listApprovals(c *gin.Context) {

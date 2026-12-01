@@ -2,6 +2,7 @@ package meta
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -62,6 +63,24 @@ func TestBashSyncThroughExecutor(t *testing.T) {
 	})
 	if !strings.Contains(res.Output, "sync-ok") {
 		t.Errorf("output = %q, want the command output", res.Output)
+	}
+}
+
+func TestBashDefaultsCwdToWorkspace(t *testing.T) {
+	b := bus.New()
+	defer b.Close()
+
+	ws := t.TempDir()
+	ex := tools.NewExecutor(b, "", "ag1")
+	res := ex.Run(resource.WithWorkspace(context.Background(), ws), ai.ToolCall{
+		CallID: "c_ws", Name: "bash",
+		Arguments: `{"command": "pwd"}`,
+	})
+	got := strings.TrimSpace(res.Output)
+	want, _ := filepath.EvalSymlinks(ws)
+	gotReal, _ := filepath.EvalSymlinks(got)
+	if gotReal != want {
+		t.Errorf("bash pwd = %q (%q), want workspace %q", got, gotReal, want)
 	}
 }
 

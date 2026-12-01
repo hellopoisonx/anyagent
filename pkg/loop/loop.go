@@ -192,6 +192,9 @@ func (l *Loop) MaxTurns() int { return l.opts.MaxTurns }
 // Context exposes the session state (budget, audit, snapshot).
 func (l *Loop) Context() *agent.Context { return l.ctx }
 
+// History returns the full agent-side conversation payloads from base to tip.
+func (l *Loop) History() []ai.Input { return l.track.Inputs() }
+
 // ApprovalMode returns the session's active tool approval mode.
 func (l *Loop) ApprovalMode() tools.ApprovalMode { return l.exec.ApprovalMode() }
 
