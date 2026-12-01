@@ -3,11 +3,10 @@ package meta
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 
 	"anyagent/pkg/ai"
 	"anyagent/pkg/resource"
+	"anyagent/pkg/resource/builtin"
 	"anyagent/pkg/tools"
 )
 
@@ -21,12 +20,12 @@ type writeArgs struct {
 var writeDefinition = tools.Definition{
 	Tool: ai.Tool{
 		Name:        "write",
-		Description: "Create or overwrite a file, or deliver content to a writable <type>://<path> resource link (e.g. file://, agent://, time://).",
+		Description: "Write or deliver content to a writable <type>://<path> resource URI (e.g. file://, agent://, time://); plain paths default to file://.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"path":    str("File path or writable <type>://<path> resource link"),
-				"content": str("Full file content"),
+				"path":    str("Writable <type>://<path> resource URI or file path (defaults to file://)"),
+				"content": str("Content to write or deliver"),
 			},
 			"required":             []string{"path", "content"},
 			"additionalProperties": false,
@@ -47,25 +46,15 @@ func (writeTool) Execute(ctx context.Context, args string) (string, error) {
 	if a.Path == "" {
 		return "", fmt.Errorf("write: path must not be empty")
 	}
-	if resource.IsLink(a.Path) {
-		res, err := resource.Write(ctx, a.Path, a.Content)
-		if err != nil {
-			return "", fmt.Errorf("write %s: %w", a.Path, err)
-		}
-		return res.Content, nil
-	}
-	if info, err := os.Stat(a.Path); err == nil && info.IsDir() {
-		return "", fmt.Errorf("write %s: is a directory", a.Path)
-	}
-	if dir := filepath.Dir(a.Path); dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return "", fmt.Errorf("write %s: %w", a.Path, err)
-		}
-	}
-	if err := os.WriteFile(a.Path, []byte(a.Content), 0o644); err != nil {
+	link, err := resource.Normalize(a.Path, builtin.TypeFile)
+	if err != nil {
 		return "", fmt.Errorf("write %s: %w", a.Path, err)
 	}
-	return fmt.Sprintf("wrote %d bytes to %s", len(a.Content), a.Path), nil
+	res, err := resource.WriteLink(ctx, link, a.Content)
+	if err != nil {
+		return "", fmt.Errorf("write %s: %w", a.Path, err)
+	}
+	return res.Content, nil
 }
 
 func init() { tools.Register(writeTool{}) }

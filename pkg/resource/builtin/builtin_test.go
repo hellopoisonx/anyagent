@@ -428,4 +428,105 @@ func TestMetaToolsResourceLinks(t *testing.T) {
 	if !strings.Contains(exp.Output, "abcde") {
 		t.Fatalf("expand_tool_result manifest:// = %q, want abcde", exp.Output)
 	}
+
+	// edit, glob, grep, bash, expand_tool_result over file://, manifest://, agent://, time://
+	eFile := ex.Run(ctx, ai.ToolCall{
+		CallID:    "ced1",
+		Name:      "edit",
+		Arguments: `{"path": "file://hello.txt", "old": "beta", "new": "BETA"}`,
+	})
+	if strings.HasPrefix(eFile.Output, "error:") {
+		t.Fatalf("edit file:// failed: %s", eFile.Output)
+	}
+	if got := ex.Run(ctx, ai.ToolCall{CallID: "cr4", Name: "read", Arguments: `{"path": "hello.txt"}`}).Output; got != "alpha\nBETA\ngamma" {
+		t.Fatalf("read plain path after edit = %q, want updated content", got)
+	}
+
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sub", "item.go"), []byte("package sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gFile := ex.Run(ctx, ai.ToolCall{
+		CallID:    "cg1",
+		Name:      "glob",
+		Arguments: `{"pattern": "**/*.go", "path": "file://."}`,
+	})
+	if gFile.Output != "sub/item.go" {
+		t.Fatalf("glob file://. = %q, want sub/item.go", gFile.Output)
+	}
+
+	grepFile := ex.Run(ctx, ai.ToolCall{
+		CallID:    "cgr1",
+		Name:      "grep",
+		Arguments: `{"pattern": "beta", "path": "file://hello.txt", "ignore_case": true}`,
+	})
+	if !strings.Contains(grepFile.Output, ":2:BETA") {
+		t.Fatalf("grep file:// = %q, want line 2 BETA", grepFile.Output)
+	}
+
+	tools.StoreToolOutput("call_grep_m", "line one\nneedle here\nline three")
+	grepManifest := ex.Run(ctx, ai.ToolCall{
+		CallID:    "cgr2",
+		Name:      "grep",
+		Arguments: `{"pattern": "needle", "path": "manifest://call_grep_m"}`,
+	})
+	if grepManifest.Output != "manifest://call_grep_m:2:needle here" {
+		t.Fatalf("grep manifest:// = %q", grepManifest.Output)
+	}
+
+	grepAgent := ex.Run(ctx, ai.ToolCall{
+		CallID:    "cgr3",
+		Name:      "grep",
+		Arguments: `{"pattern": "peer", "path": "agent://agt-peer/sync"}`,
+	})
+	if !strings.Contains(grepAgent.Output, "agent://agt-peer/sync:1:") || !strings.Contains(grepAgent.Output, "hello peer") {
+		t.Fatalf("grep agent:// = %q", grepAgent.Output)
+	}
+
+	bFile := ex.Run(ctx, ai.ToolCall{
+		CallID:    "cb1",
+		Name:      "bash",
+		Arguments: `{"command": "pwd", "cwd": "file://sub"}`,
+	})
+	wantSub, _ := filepath.EvalSymlinks(filepath.Join(dir, "sub"))
+	gotSub, _ := filepath.EvalSymlinks(strings.TrimSpace(bFile.Output))
+	if gotSub != wantSub {
+		t.Fatalf("bash cwd=file://sub pwd = %q, want %q", gotSub, wantSub)
+	}
+
+	expFile := ex.Run(ctx, ai.ToolCall{
+		CallID:    "ce2",
+		Name:      "expand_tool_result",
+		Arguments: `{"call_id": "file://hello.txt", "offset": 6, "limit": 4}`,
+	})
+	if !strings.Contains(expFile.Output, "BETA") {
+		t.Fatalf("expand_tool_result file:// = %q, want BETA", expFile.Output)
+	}
+
+	// Unsupported capability returns a clear error instead of falling back to os.*
+	if badEdit := ex.Run(ctx, ai.ToolCall{
+		CallID:    "ced_bad",
+		Name:      "edit",
+		Arguments: `{"path": "agent://agt-peer/sync", "old": "hello", "new": "hi"}`,
+	}); !strings.Contains(badEdit.Output, "not supported") {
+		t.Errorf("edit agent:// = %q, want unsupported error", badEdit.Output)
+	}
+	if badExec := ex.Run(ctx, ai.ToolCall{
+		CallID:    "cb_bad",
+		Name:      "bash",
+		Arguments: `{"command": "echo hi", "cwd": "time://+1m"}`,
+	}); !strings.Contains(badExec.Output, "not supported") {
+		t.Errorf("bash time:// = %q, want unsupported error", badExec.Output)
+	}
+
+	// Workspace escape rejected for plain path through edit as well.
+	if esc := ex.Run(ctx, ai.ToolCall{
+		CallID:    "ced_esc",
+		Name:      "edit",
+		Arguments: `{"path": "../outside.txt", "old": "a", "new": "b"}`,
+	}); !strings.Contains(esc.Output, "escapes workspace") {
+		t.Errorf("edit escaping workspace = %q, want escape error", esc.Output)
+	}
 }

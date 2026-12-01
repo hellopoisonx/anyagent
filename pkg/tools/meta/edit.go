@@ -3,10 +3,10 @@ package meta
 import (
 	"context"
 	"fmt"
-	"os"
-	"strings"
 
 	"anyagent/pkg/ai"
+	"anyagent/pkg/resource"
+	"anyagent/pkg/resource/builtin"
 	"anyagent/pkg/tools"
 )
 
@@ -22,12 +22,12 @@ type editArgs struct {
 var editDefinition = tools.Definition{
 	Tool: ai.Tool{
 		Name: "edit",
-		Description: "Replace an exact substring in a file. The old text must " +
-			"match exactly one occurrence unless all is true; empty old is an error.",
+		Description: "Replace an exact substring in an editable <type>://<path> resource URI (plain paths default to file://). " +
+			"The old text must match exactly one occurrence unless all is true; empty old is an error.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"path": str("File path to edit"),
+				"path": str("Editable <type>://<path> resource URI or file path (defaults to file://)"),
 				"old":  str("Exact text to replace; must identify the change uniquely"),
 				"new":  str("Replacement text"),
 				"all":  boolean("Replace every occurrence of old instead of exactly one"),
@@ -54,22 +54,19 @@ func (editTool) Execute(ctx context.Context, args string) (string, error) {
 	if a.Old == "" {
 		return "", fmt.Errorf("edit: old must not be empty")
 	}
-	data, err := os.ReadFile(a.Path)
+	link, err := resource.Normalize(a.Path, builtin.TypeFile)
 	if err != nil {
 		return "", fmt.Errorf("edit %s: %w", a.Path, err)
 	}
-	s := string(data)
-	n := strings.Count(s, a.Old)
-	switch {
-	case n == 0:
-		return "", fmt.Errorf("edit %s: old not found", a.Path)
-	case n > 1 && !a.All:
-		return "", fmt.Errorf("edit %s: old matches %d locations; pass all=true to replace every occurrence", a.Path, n)
-	}
-	if err := os.WriteFile(a.Path, []byte(strings.ReplaceAll(s, a.Old, a.New)), 0o644); err != nil {
+	res, err := resource.EditLink(ctx, link, resource.EditRequest{
+		Old: a.Old,
+		New: a.New,
+		All: a.All,
+	})
+	if err != nil {
 		return "", fmt.Errorf("edit %s: %w", a.Path, err)
 	}
-	return fmt.Sprintf("replaced %d occurrence(s) in %s", n, a.Path), nil
+	return res.Content, nil
 }
 
 func init() { tools.Register(editTool{}) }

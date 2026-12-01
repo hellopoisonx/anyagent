@@ -42,6 +42,23 @@ func IsLink(raw string) bool {
 	return ok && validType(typ)
 }
 
+// Normalize parses raw as a Link when it already has a <type>:// scheme,
+// or wraps it as a plain path under defaultType otherwise.
+func Normalize(raw, defaultType string) (Link, error) {
+	if IsLink(raw) {
+		return Parse(raw)
+	}
+	typ := strings.ToLower(defaultType)
+	if raw == "" || !validType(typ) {
+		return Link{}, fmt.Errorf("%w: %q", ErrInvalidLink, raw)
+	}
+	return Link{
+		Type: typ,
+		Path: raw,
+		Raw:  Format(typ, raw),
+	}, nil
+}
+
 func Parse(raw string) (Link, error) {
 	if raw == "" || strings.TrimSpace(raw) != raw {
 		return Link{}, fmt.Errorf("%w: %q", ErrInvalidLink, raw)

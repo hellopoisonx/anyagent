@@ -2,7 +2,9 @@ package builtin
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"strings"
 	"sync"
 	"time"
@@ -130,6 +132,26 @@ func (agentResolver) Write(ctx context.Context, link resource.Link, content stri
 			"topic": topic,
 		},
 	}, nil
+}
+
+func (r agentResolver) Grep(ctx context.Context, link resource.Link, req resource.GrepRequest) (resource.Result, error) {
+	re, err := compileGrepRegexp(req)
+	if err != nil {
+		return resource.Result{}, err
+	}
+	res, err := r.Resolve(ctx, link)
+	if err != nil {
+		return resource.Result{}, err
+	}
+	if count, _ := res.Meta["count"].(int); count == 0 {
+		return formatGrepResult(link, nil, false, res.Meta), nil
+	}
+	var matches []string
+	capped := false
+	if err := scanGrepLines(link.String(), []byte(res.Content), re, &matches, &capped); err != nil && !errors.Is(err, fs.SkipAll) {
+		return resource.Result{}, fmt.Errorf("agent %s: %w", link.Path, err)
+	}
+	return formatGrepResult(link, matches, capped, res.Meta), nil
 }
 
 func parseAgentPath(link resource.Link) (targetID, topic string, err error) {

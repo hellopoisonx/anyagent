@@ -8,6 +8,7 @@ import (
 
 	"anyagent/pkg/ai"
 	"anyagent/pkg/bus"
+	"anyagent/pkg/resource"
 	"anyagent/pkg/tools"
 )
 
@@ -107,5 +108,69 @@ func TestExpandToolResult(t *testing.T) {
 	})
 	if !strings.Contains(res.Output, "no stored output") {
 		t.Errorf("unknown call_id = %q, want an error", res.Output)
+	}
+}
+
+type routeTestBackend struct {
+	typ string
+}
+
+func (r routeTestBackend) Type() string { return r.typ }
+
+func (r routeTestBackend) Resolve(_ context.Context, link resource.Link) (resource.Result, error) {
+	return resource.Result{Link: link, Content: "custom-read:" + link.Path + ":" + link.Query.Get("limit")}, nil
+}
+
+func (r routeTestBackend) Write(_ context.Context, link resource.Link, content string) (resource.Result, error) {
+	return resource.Result{Link: link, Content: "custom-write:" + link.Path + ":" + content}, nil
+}
+
+func (r routeTestBackend) Edit(_ context.Context, link resource.Link, req resource.EditRequest) (resource.Result, error) {
+	return resource.Result{Link: link, Content: "custom-edit:" + link.Path + ":" + req.Old + "->" + req.New}, nil
+}
+
+func (r routeTestBackend) Glob(_ context.Context, link resource.Link, req resource.GlobRequest) (resource.Result, error) {
+	return resource.Result{Link: link, Content: "custom-glob:" + link.Path + ":" + req.Pattern}, nil
+}
+
+func (r routeTestBackend) Grep(_ context.Context, link resource.Link, req resource.GrepRequest) (resource.Result, error) {
+	return resource.Result{Link: link, Content: "custom-grep:" + link.Path + ":" + req.Pattern}, nil
+}
+
+func (r routeTestBackend) Exec(_ context.Context, link resource.Link, req resource.ExecRequest) (resource.Result, error) {
+	return resource.Result{Link: link, Content: "custom-exec:" + link.Path + ":" + req.Command}, nil
+}
+
+// TestAllMetaToolsRouteCustomResourceURI verifies every built-in meta tool
+// dispatches by <type>://<path> scheme to the registered resource backend.
+func TestAllMetaToolsRouteCustomResourceURI(t *testing.T) {
+	const scheme = "route_test_backend"
+	if _, ok := resource.Lookup(scheme); !ok {
+		resource.Register(routeTestBackend{typ: scheme})
+	}
+
+	b := bus.New()
+	defer b.Close()
+	ex := tools.NewExecutor(b, "", "ag_route")
+	ctx := context.Background()
+
+	cases := []struct {
+		tool string
+		args string
+		want string
+	}{
+		{"read", `{"path":"route_test_backend://doc/1","limit":10}`, "custom-read:doc/1:10"},
+		{"write", `{"path":"route_test_backend://doc/1","content":"hello"}`, "custom-write:doc/1:hello"},
+		{"edit", `{"path":"route_test_backend://doc/1","old":"a","new":"b"}`, "custom-edit:doc/1:a->b"},
+		{"glob", `{"path":"route_test_backend://tree","pattern":"**/*.txt"}`, "custom-glob:tree:**/*.txt"},
+		{"grep", `{"path":"route_test_backend://tree","pattern":"needle"}`, "custom-grep:tree:needle"},
+		{"bash", `{"command":"uname","cwd":"route_test_backend://vm/1"}`, "custom-exec:vm/1:uname"},
+		{"expand_tool_result", `{"call_id":"route_test_backend://blob/9","offset":0,"limit":64}`, "custom-read:blob/9:"},
+	}
+	for _, tc := range cases {
+		res := ex.Run(ctx, ai.ToolCall{CallID: "c_" + tc.tool, Name: tc.tool, Arguments: tc.args})
+		if !strings.Contains(res.Output, tc.want) {
+			t.Errorf("%s(%s) = %q, want substring %q", tc.tool, tc.args, res.Output, tc.want)
+		}
 	}
 }

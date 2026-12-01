@@ -6,23 +6,15 @@
 package meta
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"strings"
 )
 
 // Output caps keep a single tool result from flooding the model context.
 const (
-	maxBashOutput  = 64 << 10  // bash combined output
-	maxReadOutput  = 256 << 10 // file content
-	maxListEntries = 5000      // read directory listings
-	maxGlobMatches = 5000      // glob results
-	maxGrepMatches = 500       // grep match lines
-	binaryProbe    = 8 << 10   // NUL probe window for binary detection
+	maxBashOutput = 64 << 10  // bash combined output
+	maxReadOutput = 256 << 10 // resolved read content
 )
 
 // decode unmarshals the model-produced JSON arguments into v, rejecting
@@ -43,50 +35,6 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return s[:max] + "\n… output truncated"
-}
-
-// looksBinary reports whether b likely holds binary data (a NUL byte
-// within the probe window).
-func looksBinary(b []byte) bool {
-	if len(b) > binaryProbe {
-		b = b[:binaryProbe]
-	}
-	return bytes.IndexByte(b, 0) >= 0
-}
-
-// walkTree visits every entry under root (root itself excluded), pruning
-// dot-named directories and skipping dot-named files unless hidden. fn
-// receives the cleaned path and the root-relative path split into
-// segments. Returning fs.SkipDir from fn prunes a directory's contents;
-// fs.SkipAll aborts the walk. Unreadable directories are skipped rather
-// than failing the whole walk.
-func walkTree(root string, hidden bool, fn func(path string, rel []string, d fs.DirEntry) error) error {
-	_, err := os.Stat(root)
-	if err != nil {
-		return err
-	}
-	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if p != root && d != nil && d.IsDir() {
-				return fs.SkipDir // unreadable directory: prune, don't abort
-			}
-			return err
-		}
-		if p == root {
-			return nil
-		}
-		if !hidden && strings.HasPrefix(d.Name(), ".") {
-			if d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		rel, relErr := filepath.Rel(root, p)
-		if relErr != nil {
-			return relErr
-		}
-		return fn(p, strings.Split(rel, string(filepath.Separator)), d)
-	})
 }
 
 // schema helpers keep tool parameter tables declarative.

@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **内建工具统一基于 `pkg/resource` URI 路由 (`pkg/resource`, `pkg/resource/builtin`, `pkg/tools/meta`)**：
+  - `pkg/resource` 新增 `Normalize`（普通路径默认归一为指定 scheme，保留含 `?`/`#` 的普通路径）、`ErrUnsupported` 哨兵错误与可选能力接口 `Editor`、`Globber`、`Grepper`、`Execer` 及对应 `Edit`/`Glob`/`Grep`/`Exec` 路由方法。
+  - `pkg/resource/builtin` 为 `file://` 补齐 `Edit`/`Glob`/`Grep`/`Exec` 后端（统一遵守 workspace 边界与 symlink 校验），并为 `manifest://`、`agent://` 增加 `Grep` 支持。
+  - `pkg/tools/meta` 全部 7 个内建工具（`read`/`write`/`edit`/`glob`/`grep`/`bash`/`expand_tool_result`）统一接收 `<type>://<path>` URI（普通路径兼容默认路由至 `file://`，`expand_tool_result` 默认 `manifest://`）并按资源类型分发到对应后端，移除工具层重复的本地 `os.*` 文件系统实现。
+  - 同步更新 `pkg/agent/prompts/system/resource.md` 与对应单元测试。
 - **租户级 Kubernetes `agent-sandbox` (gVisor `runsc`) 隔离与总线桥接 (`pkg/sandbox`, `pkg/worker`, `cmd/anyagent-worker`, `deploy/k8s`)**：
   - 新增 `pkg/worker` 与独立守护进程 `cmd/anyagent-worker`，承接原 `pkg/web` 中的会话生命周期、单会话并发运行互斥锁（`409 Conflict`）、`loop.Loop` 编排与工具审批门控，支持在每个租户专属的 gVisor 沙箱容器内以 `bus.WithPinnedTenant` 暴露 HTTP/2 (`h2c`) gRPC `BusService` 与 `/healthz` 探针。
   - 新增 `pkg/sandbox`：按租户动态编排 `agents.x-k8s.io/v1beta1` `Sandbox` CRD 及 `extensions.agents.x-k8s.io/v1beta1` `SandboxClaim`/`SandboxWarmPool` 预热池，固定 `spec.podTemplate.spec.runtimeClassName: "gvisor"`（`runsc`），提供冷启动出站事件缓冲、无环双向总线桥接（`web.*`/`config.*` → Sandbox，`web.reply`/`web.run.frame`/`checkpoint.*` ← Sandbox）及退场时自动销毁资源。
