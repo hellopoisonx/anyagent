@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"anyagent/pkg/bus"
+	"anyagent/pkg/webproto"
 )
 
 func TestUIEndToEndFragmentsAndStatic(t *testing.T) {
@@ -28,9 +28,8 @@ func TestUIEndToEndFragmentsAndStatic(t *testing.T) {
 	provider := httptest.NewServer(http.HandlerFunc(fake.handler))
 	defer provider.Close()
 
-	buses := bus.NewManager()
-	defer buses.Close()
-	srv := httptest.NewServer(New(buses).Routes())
+	buses := newWorkerBuses(t)
+	srv := httptest.NewServer(New(buses, WithInsecureNoAuth()).Routes())
 	defer srv.Close()
 
 	client := &http.Client{Timeout: 10 * time.Second}
@@ -225,7 +224,7 @@ func TestUIEndToEndFragmentsAndStatic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET messages: %v", err)
 	}
-	var hist bus.SessionHistoryReply
+	var hist webproto.SessionHistoryReply
 	if err := json.NewDecoder(histResp.Body).Decode(&hist); err != nil {
 		t.Fatalf("decode messages: %v", err)
 	}
@@ -245,7 +244,7 @@ func TestUIEndToEndFragmentsAndStatic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET /api/capabilities: %v", err)
 	}
-	var caps bus.CapabilitiesReply
+	var caps webproto.CapabilitiesReply
 	_ = json.NewDecoder(capsResp.Body).Decode(&caps)
 	capsResp.Body.Close()
 	if capsResp.StatusCode != http.StatusOK || len(caps.Tools) == 0 || len(caps.Adapters) == 0 {
@@ -280,7 +279,7 @@ func TestUIEndToEndFragmentsAndStatic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET routines: %v", err)
 	}
-	var routines []bus.Routine
+	var routines []webproto.Routine
 	_ = json.NewDecoder(listRtnResp.Body).Decode(&routines)
 	listRtnResp.Body.Close()
 	if len(routines) != 1 || routines[0].Title != "Health Ping" {

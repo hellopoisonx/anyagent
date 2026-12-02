@@ -3,6 +3,7 @@ package ctxmgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"anyagent/pkg/agent"
 	"anyagent/pkg/ai"
 	"anyagent/pkg/bus"
+	"anyagent/pkg/resource"
 )
 
 // waitFor polls cond until it holds or the deadline expires; delivery is
@@ -37,26 +39,24 @@ func assertSequentialIDs(t *testing.T, path []*Checkpoint) {
 	}
 }
 
-// TestTrackFollowsUserInput covers the full chain: the agent context emits
-// EventUserInput on the tenant bus and the track folds the published user
-// messages back into history items, in per-agent FIFO order.
-func TestTrackFollowsUserInput(t *testing.T) {
+func TestTrackSyncUserCheckpointsAndViews(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
 
-	c := agent.New("t1", "ag1", b)
-	tr := NewTrack(b, "ag1")
+	tr, err := NewTrack(b, "ag1")
+	if err != nil {
+		t.Fatalf("NewTrack: %v", err)
+	}
+	defer tr.Close()
 
 	ctx := context.Background()
-	for _, content := range []string{"hello", "world"} {
-		if err := c.EmitUserInput(ctx, content); err != nil {
-			t.Fatalf("EmitUserInput(%q): %v", content, err)
-		}
-	}
-
-	waitFor(t, func() bool { return len(tr.Path()) == 2 })
+	tr.ExecContext(ctx, UserOp("hello"))
+	tr.ExecContext(ctx, UserOp("world"))
 
 	path := tr.Path()
+	if len(path) != 2 {
+		t.Fatalf("len(Path) = %d, want 2", len(path))
+	}
 	assertSequentialIDs(t, path)
 	if path[0].OpType != OpUser || path[1].OpType != OpUser {
 		t.Errorf("checkpoint OpTypes = %q, %q, want %q", path[0].OpType, path[1].OpType, OpUser)
@@ -81,7 +81,12 @@ func TestFoldEmptyTrack(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
 
-	tr := NewTrack(b, "ag1")
+	tr, err := NewTrack(b, "ag1")
+	if err != nil {
+		t.Fatalf("NewTrack: %v", err)
+	}
+	defer tr.Close()
+
 	for name, got := range map[string][]ai.Input{"Visible": tr.Visible(), "Inputs": tr.Inputs()} {
 		if got == nil || len(got) != 0 {
 			t.Errorf("%s = %#v, want empty non-nil slice", name, got)
@@ -91,22 +96,22 @@ func TestFoldEmptyTrack(t *testing.T) {
 
 // TestCompressionForksNewHead: EventOutOfBudget runs the compress op, folding
 // the visible window into a Head checkpoint; Visible collapses to the summary
-// while Inputs keeps the full history, and later events append above the new
-// Head.
+// while Inputs keeps the full history, and later checkpoints append above the
+// new Head.
 func TestCompressionForksNewHead(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
 
-	c := agent.New("t1", "ag1", b)
-	tr := NewTrack(b, "ag1")
+	c := agent.New(b, "t1", "ag1")
+	tr, err := NewTrack(b, "ag1")
+	if err != nil {
+		t.Fatalf("NewTrack: %v", err)
+	}
+	defer tr.Close()
 
 	ctx := context.Background()
-	for _, content := range []string{"a", "b"} {
-		if err := c.EmitUserInput(ctx, content); err != nil {
-			t.Fatalf("EmitUserInput(%q): %v", content, err)
-		}
-	}
-	waitFor(t, func() bool { return len(tr.Path()) == 2 })
+	tr.ExecContext(ctx, UserOp("a"))
+	tr.ExecContext(ctx, UserOp("b"))
 
 	if err := c.EmitOutOfBudget(ctx); err != nil {
 		t.Fatalf("EmitOutOfBudget: %v", err)
@@ -132,43 +137,55 @@ func TestCompressionForksNewHead(t *testing.T) {
 	}
 
 	// Post-fork input appends above the new Head.
-	if err := c.EmitUserInput(ctx, "c"); err != nil {
-		t.Fatalf("EmitUserInput(%q): %v", "c", err)
-	}
-	waitFor(t, func() bool { return len(tr.Path()) == 4 })
+	tr.ExecContext(ctx, UserOp("c"))
 	if got, want := tr.Visible(), []ai.Input{summary, userMsg("c")}; !reflect.DeepEqual(got, want) {
 		t.Errorf("Visible after fork = %#v, want %#v", got, want)
 	}
 }
 
 // TestCompressEmptyWindowNoop: the compress op returns the tip unchanged when
-// there is nothing to compress, so no checkpoint is created. Same-agent
-// serial delivery guarantees the no-op ran before the next user op lands.
+// there is nothing to compress, so no checkpoint is created.
 func TestCompressEmptyWindowNoop(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
 
-	c := agent.New("t1", "ag1", b)
-	tr := NewTrack(b, "ag1")
+	c := agent.New(b, "t1", "ag1")
+	tr, err := NewTrack(b, "ag1")
+	if err != nil {
+		t.Fatalf("NewTrack: %v", err)
+	}
+	defer tr.Close()
 
 	ctx := context.Background()
+	done := make(chan struct{}, 1)
+	if _, err := bus.Subscribe(ctx, b, string(agent.EventOutOfBudget), func(_ context.Context, _ bus.Event[agent.OutOfBudget]) error {
+		done <- struct{}{}
+		return nil
+	}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
 	if err := c.EmitOutOfBudget(ctx); err != nil {
 		t.Fatalf("EmitOutOfBudget: %v", err)
 	}
-	if err := c.EmitUserInput(ctx, "a"); err != nil {
-		t.Fatalf("EmitUserInput: %v", err)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for out_of_budget delivery")
 	}
-	waitFor(t, func() bool { return len(tr.Path()) == 1 })
 
+	tr.ExecContext(ctx, UserOp("a"))
+	if got := len(tr.Path()); got != 1 {
+		t.Fatalf("len(Path) = %d, want 1 (compress must not materialize)", got)
+	}
 	if got := tr.Path()[0].OpType; got != OpUser {
-		t.Errorf("sole checkpoint OpType = %q, want %q (compress must not materialize)", got, OpUser)
+		t.Errorf("sole checkpoint OpType = %q, want %q", got, OpUser)
 	}
 	if got, want := tr.Visible(), []ai.Input{userMsg("a")}; !reflect.DeepEqual(got, want) {
 		t.Errorf("Visible = %#v, want %#v", got, want)
 	}
 }
 
-// recv fails unless an event arrives within the deadline.
 func recv(t *testing.T, ch <-chan string) string {
 	t.Helper()
 	select {
@@ -180,41 +197,41 @@ func recv(t *testing.T, ch <-chan string) string {
 	}
 }
 
-// TestTrackIgnoresOtherAgents: a track is bound to one agent; events from
-// other agents on the same tenant bus never touch its chain. The probe
-// subscribes after the track, and dispatch invokes subscribers in
-// registration order on the agent's serial queue — so once the probe observes
-// an event, the track's handler for it has already run.
+// TestTrackIgnoresOtherAgents: a track is bound to one agent; async bus events
+// from other agents on the same tenant bus never touch its chain.
 func TestTrackIgnoresOtherAgents(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
 
-	ag1 := agent.New("t1", "ag1", b)
-	ag2 := agent.New("t1", "ag2", b)
-	tr := NewTrack(b, "ag1")
+	ag2 := agent.New(b, "t1", "ag2")
+	tr, err := NewTrack(b, "ag1")
+	if err != nil {
+		t.Fatalf("NewTrack: %v", err)
+	}
+	defer tr.Close()
 
 	delivered := make(chan string, 8)
-	bus.Subscribe(b, "agent.*", func(_ context.Context, e bus.Event[json.RawMessage]) error {
+	if _, err := bus.Subscribe(context.Background(), b, "*", func(_ context.Context, e bus.Event[json.RawMessage]) error {
 		delivered <- string(e.Type) + "@" + e.AgentID
 		return nil
-	})
+	}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
 
 	ctx := context.Background()
-	if err := ag2.EmitUserInput(ctx, "intruder"); err != nil {
-		t.Fatalf("EmitUserInput: %v", err)
-	}
 	if err := ag2.EmitOutOfBudget(ctx); err != nil {
 		t.Fatalf("EmitOutOfBudget: %v", err)
 	}
-	if err := ag2.EmitInstructions(ctx, "foreign instructions"); err != nil {
-		t.Fatalf("EmitInstructions: %v", err)
+	if _, err := bus.Publish(ctx, b, resource.EventAgentMessage, "ag2", resource.AgentMessage{From: "peer", To: "ag2", Content: "foreign"}); err != nil {
+		t.Fatalf("Publish agent message: %v", err)
 	}
-	if err := ag2.EmitSkills(ctx, "foreign section"); err != nil {
-		t.Fatalf("EmitSkills: %v", err)
+	if _, err := bus.Publish(ctx, b, resource.EventTimeDelivered, "ag2", resource.TimeDelivered{ID: "t1", Content: "foreign"}); err != nil {
+		t.Fatalf("Publish time delivered: %v", err)
 	}
 	for _, want := range []string{
-		"agent.user_input@ag2", "agent.out_of_budget@ag2",
-		"agent.instructions@ag2", "agent.skills@ag2",
+		"agent.out_of_budget@ag2",
+		string(resource.EventAgentMessage) + "@ag2",
+		string(resource.EventTimeDelivered) + "@ag2",
 	} {
 		if got := recv(t, delivered); got != want {
 			t.Fatalf("probe = %q, want %q", got, want)
@@ -224,42 +241,42 @@ func TestTrackIgnoresOtherAgents(t *testing.T) {
 		t.Fatalf("track grew to %d checkpoints from foreign events, want 0", n)
 	}
 
-	// Positive control: the bound agent's events do land.
-	if err := ag1.EmitUserInput(ctx, "mine"); err != nil {
-		t.Fatalf("EmitUserInput: %v", err)
+	// Positive control: the bound agent's async notifications do land.
+	if _, err := bus.Publish(ctx, b, resource.EventAgentMessage, "ag1", resource.AgentMessage{From: "peer", To: "ag1", Content: "mine"}); err != nil {
+		t.Fatalf("Publish own agent message: %v", err)
 	}
 	waitFor(t, func() bool { return len(tr.Path()) == 1 })
-	if got, want := tr.Visible(), []ai.Input{userMsg("mine")}; !reflect.DeepEqual(got, want) {
-		t.Errorf("Visible = %#v, want %#v", got, want)
+	if got := tr.Path()[0].OpType; got != OpNotification {
+		t.Errorf("OpType = %q, want %q", got, OpNotification)
 	}
 }
 
-// TestExecCustomOp: Exec is the extension point for custom ops — the track
+// TestExecCustomOp: ExecContext is the extension point for custom ops — the track
 // links and stamps the produced checkpoint, while an op returning the tip or
 // nil leaves the chain unchanged.
 func TestExecCustomOp(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
 
-	c := agent.New("t1", "ag1", b)
-	tr := NewTrack(b, "ag1")
+	tr, err := NewTrack(b, "ag1")
+	if err != nil {
+		t.Fatalf("NewTrack: %v", err)
+	}
+	defer tr.Close()
 
-	tr.Exec(func(prev *Checkpoint) *Checkpoint {
+	ctx := context.Background()
+	tr.ExecContext(ctx, func(prev *Checkpoint) *Checkpoint {
 		if prev != nil {
 			t.Errorf("prev = %v, want nil on an empty track", prev)
 		}
 		return &Checkpoint{OpType: OpSystem, Payload: ai.Message{Role: ai.RoleSystem, Content: "rules"}}
 	})
-
-	if err := c.EmitUserInput(context.Background(), "x"); err != nil {
-		t.Fatalf("EmitUserInput: %v", err)
-	}
-	waitFor(t, func() bool { return len(tr.Path()) == 2 })
+	tr.ExecContext(ctx, UserOp("x"))
 
 	// No-op ops must not grow or mutate the chain.
 	tip := tr.Path()[1]
-	tr.Exec(func(prev *Checkpoint) *Checkpoint { return prev })
-	tr.Exec(func(*Checkpoint) *Checkpoint { return nil })
+	tr.ExecContext(ctx, func(prev *Checkpoint) *Checkpoint { return prev })
+	tr.ExecContext(ctx, func(*Checkpoint) *Checkpoint { return nil })
 	if path := tr.Path(); len(path) != 2 || path[1] != tip {
 		t.Fatalf("chain changed by no-op ops: len = %d, want 2", len(path))
 	}
@@ -270,195 +287,115 @@ func TestExecCustomOp(t *testing.T) {
 	}
 }
 
-// TestSystemOp: the system op appends a system prompt checkpoint, is a no-op
-// when the tip already carries the identical prompt, and appends again once
-// other checkpoints intervene or the prompt changes.
-func TestSystemOp(t *testing.T) {
+// TestTrackIgnoresSyncBusEvents verifies that EventUserInput, EventInstructions,
+// and EventSkills emitted for observability/audit never duplicate loop-committed
+// checkpoints, while genuinely async notifications still fold behind the closing
+// assistant message.
+func TestTrackIgnoresSyncBusEvents(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
 
-	tr := NewTrack(b, "ag1")
-
-	tr.Exec(SystemOp("rules v1"))
-	tr.Exec(SystemOp("rules v1")) // identical at tip: no-op
-	tr.Exec(userOp(userMsg("x")))
-	tr.Exec(SystemOp("rules v1")) // tip moved: appends again
-	tr.Exec(SystemOp("rules v2")) // changed prompt: appends
-
-	path := tr.Path()
-	assertSequentialIDs(t, path)
-	if len(path) != 4 {
-		t.Fatalf("path len = %d, want 4", len(path))
+	c := agent.New(b, "t1", "ag1")
+	tr, err := NewTrack(b, "ag1")
+	if err != nil {
+		t.Fatalf("NewTrack: %v", err)
 	}
-	for _, i := range []int{0, 2, 3} {
-		if path[i].OpType != OpSystem {
-			t.Errorf("path[%d].OpType = %q, want %q", i, path[i].OpType, OpSystem)
-		}
-	}
-	want := []ai.Input{
-		ai.Message{Role: ai.RoleSystem, Content: "rules v1"},
-		userMsg("x"),
-		ai.Message{Role: ai.RoleSystem, Content: "rules v1"},
-		ai.Message{Role: ai.RoleSystem, Content: "rules v2"},
-	}
-	if got := tr.Visible(); !reflect.DeepEqual(got, want) {
-		t.Errorf("Visible = %#v, want %#v", got, want)
-	}
-}
-
-// TestSystemOpEmptyPanics: an empty prompt is a programming error.
-func TestSystemOpEmptyPanics(t *testing.T) {
-	defer func() {
-		if recover() == nil {
-			t.Fatal("SystemOp(\"\") did not panic")
-		}
-	}()
-	SystemOp("")
-}
-
-// TestInjectOp: produce runs at execution time with the current tip, so the
-// injected payload reflects state at injection; a nil payload injects
-// nothing.
-func TestInjectOp(t *testing.T) {
-	b := bus.New()
-	defer b.Close()
-
-	tr := NewTrack(b, "ag1")
-	tr.Exec(userOp(userMsg("x")))
-
-	// Dynamic: the payload derives from chain state at execution time.
-	tr.Exec(InjectOp(func(prev *Checkpoint) ai.Input {
-		if prev == nil || prev.OpType != OpUser {
-			t.Errorf("prev = %+v, want the user checkpoint tip", prev)
-		}
-		return ai.Message{Role: ai.RoleSystem, Content: "n=1"}
-	}))
-
-	// Same op shape, fresh value: not deduplicated like SystemOp.
-	tr.Exec(InjectOp(func(*Checkpoint) ai.Input {
-		return ai.Message{Role: ai.RoleSystem, Content: "n=2"}
-	}))
-
-	// nil payload is the no-op escape hatch.
-	tr.Exec(InjectOp(func(*Checkpoint) ai.Input { return nil }))
-
-	path := tr.Path()
-	assertSequentialIDs(t, path)
-	if len(path) != 3 {
-		t.Fatalf("path len = %d, want 3", len(path))
-	}
-	for _, i := range []int{1, 2} {
-		if path[i].OpType != OpInject {
-			t.Errorf("path[%d].OpType = %q, want %q", i, path[i].OpType, OpInject)
-		}
-	}
-	want := []ai.Input{
-		userMsg("x"),
-		ai.Message{Role: ai.RoleSystem, Content: "n=1"},
-		ai.Message{Role: ai.RoleSystem, Content: "n=2"},
-	}
-	if got := tr.Visible(); !reflect.DeepEqual(got, want) {
-		t.Errorf("Visible = %#v, want %#v", got, want)
-	}
-}
-
-// TestInjectOpNilPanics: a nil produce is a programming error.
-func TestInjectOpNilPanics(t *testing.T) {
-	defer func() {
-		if recover() == nil {
-			t.Fatal("InjectOp(nil) did not panic")
-		}
-	}()
-	InjectOp(nil)
-}
-
-// TestRegisterProducerPanics: empty name, nil produce and duplicate names
-// are programming errors.
-func TestRegisterProducerPanics(t *testing.T) {
-	noop := func(*Checkpoint) ai.Input { return nil }
-	for name, tc := range map[string]struct {
-		producerName string
-		produce      func(*Checkpoint) ai.Input
-	}{
-		"empty name":  {"", noop},
-		"nil produce": {"p", nil},
-		"duplicate":   {"dup", noop},
-	} {
-		t.Run(name, func(t *testing.T) {
-			b := bus.New()
-			defer b.Close()
-			tr := NewTrack(b, "ag1")
-			tr.RegisterProducer("dup", noop)
-			defer func() {
-				if recover() == nil {
-					t.Fatal("RegisterProducer did not panic")
-				}
-			}()
-			tr.RegisterProducer(tc.producerName, tc.produce)
-		})
-	}
-}
-
-// TestTrackSeedsStartup: the startup events assemble the chain — the
-// instructions event executes a system op, the skills event a skills op, and
-// later user input lands on top, all in per-agent FIFO order.
-func TestTrackSeedsStartup(t *testing.T) {
-	b := bus.New()
-	defer b.Close()
-
-	c := agent.New("t1", "ag1", b)
-	tr := NewTrack(b, "ag1")
+	defer tr.Close()
 
 	ctx := context.Background()
-	if err := c.EmitInstructions(ctx, "base instructions"); err != nil {
+	tr.ExecContext(ctx, SystemOp("base"))
+	tr.ExecContext(ctx, SkillsOp("skills"))
+	tr.ExecContext(ctx, UserOp("hello"))
+	if err := c.EmitInstructions(ctx, "base"); err != nil {
 		t.Fatalf("EmitInstructions: %v", err)
 	}
-	if err := c.EmitSkills(ctx, "project section"); err != nil {
+	if err := c.EmitSkills(ctx, "skills"); err != nil {
 		t.Fatalf("EmitSkills: %v", err)
 	}
 	if err := c.EmitUserInput(ctx, "hello"); err != nil {
 		t.Fatalf("EmitUserInput: %v", err)
 	}
+	if _, err := bus.Publish(ctx, b, resource.EventAgentMessage, "ag1", resource.AgentMessage{From: "peer", To: "ag1", Content: "ping"}); err != nil {
+		t.Fatalf("Publish agent message: %v", err)
+	}
+	if _, err := bus.Publish(ctx, b, resource.EventTimeDelivered, "ag1", resource.TimeDelivered{ID: "tm1", Content: "tick"}); err != nil {
+		t.Fatalf("Publish time delivered: %v", err)
+	}
 
-	waitFor(t, func() bool { return len(tr.Path()) == 3 })
+	// Close the turn so async notifications flush behind the assistant reply.
+	tr.ExecContext(ctx, ModelOp(ai.Message{Role: ai.RoleAssistant, Content: "ack"}))
+	waitFor(t, func() bool { return len(tr.Path()) == 6 })
 
 	path := tr.Path()
-	assertSequentialIDs(t, path)
-	for i, want := range []OpType{OpSystem, OpSkills, OpUser} {
+	wantOps := []OpType{OpSystem, OpSkills, OpUser, OpModel, OpNotification, OpNotification}
+	for i, want := range wantOps {
 		if path[i].OpType != want {
 			t.Errorf("path[%d].OpType = %q, want %q", i, path[i].OpType, want)
 		}
 	}
-
-	sysMsg := func(content string) ai.Message { return ai.Message{Role: ai.RoleSystem, Content: content} }
-	want := []ai.Input{sysMsg("base instructions"), sysMsg("project section"), userMsg("hello")}
-	if got := tr.Visible(); !reflect.DeepEqual(got, want) {
-		t.Errorf("Visible = %#v, want %#v", got, want)
-	}
-	if got := tr.Inputs(); !reflect.DeepEqual(got, want) {
-		t.Errorf("Inputs = %#v, want %#v", got, want)
-	}
 }
 
-// TestSkillsEventEmptySectionNoop: a skills event carrying an empty section —
-// the .agents scan found nothing — leaves the chain unchanged. Same-agent
-// serial delivery guarantees the no-op ran before the user op lands.
-func TestSkillsEventEmptySectionNoop(t *testing.T) {
+// TestTrackCloseCleanup verifies that Close removes all bus subscriptions,
+// unregisters the bus OnClose hook, stops the checkpoint emitter goroutine,
+// is idempotent, and NewTrack on a closed bus returns bus.ErrClosed.
+func TestTrackCloseCleanup(t *testing.T) {
 	b := bus.New()
-	defer b.Close()
 
-	c := agent.New("t1", "ag1", b)
-	tr := NewTrack(b, "ag1")
+	tr, err := NewTrack(b, "ag1")
+	if err != nil {
+		t.Fatalf("NewTrack: %v", err)
+	}
 
 	ctx := context.Background()
-	if err := c.EmitSkills(ctx, ""); err != nil {
-		t.Fatalf("EmitSkills: %v", err)
+	tr.ExecContext(ctx, UserOp("before-close"))
+	if len(tr.Path()) != 1 {
+		t.Fatalf("len(Path) = %d, want 1", len(tr.Path()))
 	}
-	if err := c.EmitUserInput(ctx, "x"); err != nil {
-		t.Fatalf("EmitUserInput: %v", err)
+
+	tr.Close()
+	tr.Close() // idempotent
+
+	// Verify the unregClose hook was cleared.
+	tr.mu.RLock()
+	hasCloseHook := tr.unregClose != nil
+	hasUnsubs := len(tr.unsubs) > 0
+	tr.mu.RUnlock()
+	if hasCloseHook || hasUnsubs {
+		t.Fatalf("Close left hooks registered: unregClose=%v unsubs=%v", hasCloseHook, hasUnsubs)
 	}
-	waitFor(t, func() bool { return len(tr.Path()) == 1 })
-	if got, want := tr.Visible(), []ai.Input{userMsg("x")}; !reflect.DeepEqual(got, want) {
-		t.Errorf("Visible = %#v, want %#v (no empty skills checkpoint)", got, want)
+
+	// Publish async events after Close and synchronize via a trailing sentinel
+	// on the same agent queue to prove the bus worker processed them all.
+	done := make(chan struct{}, 1)
+	unsub, err := bus.Subscribe(ctx, b, "test.sentinel", func(_ context.Context, _ bus.Event[struct{}]) error {
+		done <- struct{}{}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Subscribe sentinel: %v", err)
+	}
+	defer unsub()
+
+	if _, err := bus.Publish(ctx, b, resource.EventAgentMessage, "ag1", resource.AgentMessage{To: "ag1", Content: "ignored"}); err != nil {
+		t.Fatalf("Publish agent message: %v", err)
+	}
+	if _, err := bus.Publish(ctx, b, "test.sentinel", "ag1", struct{}{}); err != nil {
+		t.Fatalf("Publish sentinel: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sentinel not processed within 2s")
+	}
+
+	if got := len(tr.Path()); got != 1 {
+		t.Fatalf("len(Path) after Close = %d, want 1", got)
+	}
+
+	// Closing the bus afterward must succeed cleanly, and NewTrack on a closed
+	// bus must fail with bus.ErrClosed without leaking a goroutine.
+	_ = b.Close()
+	if _, err := NewTrack(b, "ag2"); !errors.Is(err, bus.ErrClosed) {
+		t.Fatalf("NewTrack on closed bus err = %v, want bus.ErrClosed", err)
 	}
 }

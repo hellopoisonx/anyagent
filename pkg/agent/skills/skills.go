@@ -29,7 +29,7 @@ import (
 )
 
 // DefaultDir is the workspace directory scanned for project guidance and
-// skills, relative to the process working directory.
+// skills, relative to the workspace root.
 const DefaultDir = ".agents"
 
 // Metadata is one discovered skill: the prompt-level identity plus the
@@ -67,12 +67,17 @@ func Scan(root string) (*Set, error) {
 			return "", fmt.Errorf("skills: read %s: %w", path, err)
 		}
 	}
+	cleanRoot := filepath.Clean(root)
+	rootAgentsPath := filepath.Join(filepath.Dir(cleanRoot), "AGENTS.md")
+	agentsPath := filepath.Join(cleanRoot, "AGENTS.md")
 	var err error
-	if set.RootAgentsMD, err = readMD("AGENTS.md"); err != nil {
+	if set.RootAgentsMD, err = readMD(rootAgentsPath); err != nil {
 		return nil, err
 	}
-	if set.AgentsMD, err = readMD(filepath.Join(root, "AGENTS.md")); err != nil {
-		return nil, err
+	if agentsPath != rootAgentsPath {
+		if set.AgentsMD, err = readMD(agentsPath); err != nil {
+			return nil, err
+		}
 	}
 	if set.RootAgentsMD != "" && set.RootAgentsMD == set.AgentsMD {
 		set.AgentsMD = ""
@@ -96,14 +101,14 @@ func Scan(root string) (*Set, error) {
 		}
 		m, err := metadata(e.Name(), path, string(body))
 		if err != nil {
-			logs.Warn("skills.scan.skip", zap.String("dir", e.Name()), zap.String("reason", err.Error()))
+			logs.Warn("skills: scan skip", zap.String("dir", e.Name()), zap.String("reason", err.Error()))
 			continue
 		}
 		set.Skills = append(set.Skills, *m)
 	}
 	sort.Slice(set.Skills, func(i, j int) bool { return set.Skills[i].Name < set.Skills[j].Name })
 
-	logs.Info("skills.scan", zap.String("root", root),
+	logs.Info("skills: scan", zap.String("root", root),
 		zap.Bool("root_agents_md", set.RootAgentsMD != ""), zap.Bool("agents_md", set.AgentsMD != ""),
 		zap.Int("skills", len(set.Skills)))
 	return set, nil

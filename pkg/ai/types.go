@@ -21,30 +21,30 @@ const (
 
 // Message is a conversation turn.
 type Message struct {
-	Role    Role
-	Content string
+	Role    Role   `json:"role"`
+	Content string `json:"content"`
 }
 
 // ToolCall replays an assistant function call so its ToolResult
 // can follow in the same input list.
 type ToolCall struct {
-	CallID    string // model-generated call id
-	Name      string
-	Arguments string // raw JSON arguments
+	CallID    string `json:"call_id"` // model-generated call id
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"` // raw JSON arguments
 }
 
 // ToolResult is a tool's output for a preceding ToolCall.
 type ToolResult struct {
-	CallID string
-	Output string
+	CallID string `json:"call_id"`
+	Output string `json:"output"`
 }
 
 // Tool declares a callable function the model may invoke; Parameters is
 // the JSON schema of its arguments object.
 type Tool struct {
-	Name        string
-	Description string
-	Parameters  map[string]any
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters,omitempty"`
 }
 
 // Reasoning replays a model reasoning item that precedes a ToolCall.
@@ -52,10 +52,10 @@ type Tool struct {
 // (required for stateless store=false); DeepSeek merges plain Content and
 // ignores Summary/EncryptedContent. Fill only what the provider returned.
 type Reasoning struct {
-	ID               string
-	Summary          string
-	Content          string // plain chain-of-thought text
-	EncryptedContent string
+	ID               string `json:"id,omitempty"`
+	Summary          string `json:"summary,omitempty"`
+	Content          string `json:"content,omitempty"` // plain chain-of-thought text
+	EncryptedContent string `json:"encrypted_content,omitempty"`
 }
 
 // Input is one request item: Message, ToolCall, ToolResult, or Reasoning.
@@ -73,8 +73,8 @@ func (Reasoning) isItem()  {}
 // Result carries one generation's output: the aggregated text plus the
 // non-text output items (function_call, reasoning) for agent-loop replay.
 type Result struct {
-	Text    string
-	Outputs []Input
+	Text    string  `json:"text"`
+	Outputs []Input `json:"outputs,omitempty"`
 }
 
 // Effort is a reasoning effort level.
@@ -101,8 +101,8 @@ const (
 
 // Event is one streamed delta.
 type Event struct {
-	Kind  EventKind
-	Delta string
+	Kind  EventKind `json:"kind"`
+	Delta string    `json:"delta"`
 }
 
 // Streamer consumes one streamed generation. Next drives the event loop;

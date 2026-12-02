@@ -57,18 +57,17 @@ type Manager struct {
 	cm        crypt.ConfigManager
 
 	mu      sync.Mutex
+	closed  bool
 	tenants map[string]*Tenant
 }
 
 // NewManager validates opts and builds the etcd-backed config manager. The
 // underlying etcd client is lazy (created by crypt, shared per endpoint set
-// with viper remote reads), so no I/O happens here.
-func NewManager(opts Options, buses *bus.Manager) (*Manager, error) {
+// with viper remote reads), so no I/O happens here. Bind a bus manager with
+// AttachManager before using Tenant or automatic per-tenant watchers.
+func NewManager(opts Options) (*Manager, error) {
 	if len(opts.Endpoints) == 0 {
 		return nil, fmt.Errorf("config: no etcd endpoints")
-	}
-	if buses == nil {
-		return nil, fmt.Errorf("config: nil bus manager")
 	}
 	interval := opts.Interval
 	if interval <= 0 {
@@ -87,7 +86,6 @@ func NewManager(opts Options, buses *bus.Manager) (*Manager, error) {
 		prefix:    normalizePrefix(opts.Prefix),
 		interval:  interval,
 		log:       log,
-		buses:     buses,
 		cm:        cm,
 		tenants:   make(map[string]*Tenant),
 	}, nil
@@ -108,34 +106,103 @@ func (m *Manager) key(tenantID string) string {
 	return m.prefix + "/" + tenantID
 }
 
-// Tenant returns the tenant's config handle, creating and starting its
-// watcher on first use (mirrors bus.Manager.Bus). An empty tenantID or one
-// containing "/" is a programming error and panics ("/" would escape the
-// tenant key namespace).
-func (m *Manager) Tenant(tenantID string) *Tenant {
-	if tenantID == "" {
-		panic("config: Manager.Tenant: empty tenantID")
-	}
-	if strings.Contains(tenantID, "/") {
-		panic(fmt.Sprintf("config: Manager.Tenant: tenantID %q contains %q", tenantID, "/"))
+// AttachManager binds m to buses so every tenant bus receives a config watcher
+// attached directly to that bus and tenant teardown stops its watcher.
+func (m *Manager) AttachManager(buses *bus.Manager) {
+	if buses == nil {
+		return
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	t, ok := m.tenants[tenantID]
-	if !ok {
-		t = newTenant(tenantID, m.key(tenantID), m.buses.Bus(tenantID), m.endpoints, m.interval, m.log)
-		m.tenants[tenantID] = t
-		go t.watch()
+	if m.closed || m.buses == buses {
+		m.mu.Unlock()
+		return
+	}
+	m.buses = buses
+	m.mu.Unlock()
+
+	buses.OnTenant(func(tenantID string, b *bus.Bus) {
+		if _, err := m.AttachTenant(tenantID, b); err != nil {
+			m.log.Warn("config: attach tenant failed", zap.String("tenant", tenantID), zap.Error(err))
+		}
+	})
+	buses.OnCloseTenant(m.CloseTenant)
+}
+
+// AttachTenant binds a config watcher for tenantID directly to b without
+// calling m.buses.Bus(tenantID), making it safe inside bus.Manager.OnTenant
+// hooks. Validates tenantID with bus.ValidateTenantID and returns ErrClosed
+// when m is closed.
+func (m *Manager) AttachTenant(tenantID string, b *bus.Bus) (*Tenant, error) {
+	if err := bus.ValidateTenantID(tenantID); err != nil {
+		return nil, fmt.Errorf("config: AttachTenant: %w", err)
+	}
+	if b == nil {
+		return nil, fmt.Errorf("config: AttachTenant: nil bus")
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, ErrClosed
+	}
+	var prev *Tenant
+	if existing, ok := m.tenants[tenantID]; ok {
+		if existing.bus == b {
+			m.mu.Unlock()
+			return existing, nil
+		}
+		prev = existing
+	}
+	t := newTenant(tenantID, m.key(tenantID), b, m.endpoints, m.interval, m.log)
+	m.tenants[tenantID] = t
+	m.mu.Unlock()
+	if prev != nil {
+		prev.stop()
+	}
+	go t.watch()
+	return t, nil
+}
+
+// Tenant returns the tenant's config handle, creating and starting its
+// watcher on first use (mirrors bus.Manager.Bus). Returns nil if m is closed,
+// not attached to a bus.Manager, or tenantID fails bus.ValidateTenantID.
+func (m *Manager) Tenant(tenantID string) *Tenant {
+	if err := bus.ValidateTenantID(tenantID); err != nil {
+		m.log.Warn("config: ignoring invalid tenantID", zap.String("tenant", tenantID), zap.Error(err))
+		return nil
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
+	if t, ok := m.tenants[tenantID]; ok {
+		m.mu.Unlock()
+		return t
+	}
+	buses := m.buses
+	m.mu.Unlock()
+	if buses == nil {
+		return nil
+	}
+	t, err := m.AttachTenant(tenantID, buses.Bus(tenantID))
+	if err != nil {
+		return nil
 	}
 	return t
 }
 
 // Put writes the whole tenant document to etcd. The watcher picks the
-// change up within one Interval. Errors: invalid tenantID ("" or contains
-// "/"), doc not a JSON object, or the etcd put failure.
+// change up within one Interval. Errors: invalid tenantID (per
+// bus.ValidateTenantID), closed manager, doc not a JSON object, or etcd failure.
 func (m *Manager) Put(tenantID string, doc []byte) error {
-	if tenantID == "" || strings.Contains(tenantID, "/") {
-		return fmt.Errorf("config: Put: invalid tenantID %q", tenantID)
+	if err := bus.ValidateTenantID(tenantID); err != nil {
+		return fmt.Errorf("config: Put: invalid tenantID %q: %w", tenantID, err)
+	}
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		return ErrClosed
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(doc, &obj); err != nil || obj == nil {
@@ -160,9 +227,10 @@ func (m *Manager) CloseTenant(tenantID string) {
 	}
 }
 
-// Close stops every watcher. Idempotent.
+// Close stops every watcher and prevents new watchers from being created. Idempotent.
 func (m *Manager) Close() error {
 	m.mu.Lock()
+	m.closed = true
 	tenants := m.tenants
 	m.tenants = make(map[string]*Tenant)
 	m.mu.Unlock()
@@ -247,12 +315,25 @@ func (t *Tenant) Unmarshal(v any) error {
 	return json.Unmarshal(t.curRaw, v)
 }
 
-// Load blocks until the first successful read of the tenant document, then
-// returns nil; returns ctx.Err() if ctx is done first.
-func (t *Tenant) Load(ctx context.Context) error {
+// WaitLoaded blocks until the first successful read of the tenant document,
+// then returns nil; returns ErrClosed if the watcher stops before loading, or
+// ctx.Err() if ctx is done first.
+func (t *Tenant) WaitLoaded(ctx context.Context) error {
 	select {
 	case <-t.loadedCh:
 		return nil
+	default:
+	}
+	select {
+	case <-t.loadedCh:
+		return nil
+	case <-t.done:
+		select {
+		case <-t.loadedCh:
+			return nil
+		default:
+			return ErrClosed
+		}
 	case <-ctx.Done():
 		return ctx.Err()
 	}

@@ -56,9 +56,9 @@ func hasPending(ex *Executor, callID string) bool {
 
 // runPending starts ex.Run(call) in the background and returns once callID
 // is parked as a pending approval; the ToolResult arrives on the channel.
-func runPending(t *testing.T, ex *Executor, call ai.ToolCall) <-chan ai.ToolResult {
+func runPending(t *testing.T, ex *Executor, call ai.ToolCall) <-chan RunResult {
 	t.Helper()
-	done := make(chan ai.ToolResult, 1)
+	done := make(chan RunResult, 1)
 	go func() { done <- ex.Run(context.Background(), call) }()
 	deadline := time.Now().Add(2 * time.Second)
 	for !hasPending(ex, call.CallID) {
@@ -69,20 +69,20 @@ func runPending(t *testing.T, ex *Executor, call ai.ToolCall) <-chan ai.ToolResu
 	}
 	select {
 	case res := <-done:
-		t.Fatalf("Run returned %q before the approval was resolved", res.Output)
+		t.Fatalf("Run returned %q before the approval was resolved", res.Result.Output)
 	default:
 	}
 	return done
 }
 
-func awaitResult(t *testing.T, done <-chan ai.ToolResult) ai.ToolResult {
+func awaitResult(t *testing.T, done <-chan RunResult) RunResult {
 	t.Helper()
 	select {
 	case res := <-done:
 		return res
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return within 2s")
-		return ai.ToolResult{}
+		return RunResult{}
 	}
 }
 
@@ -107,15 +107,15 @@ func TestParseApprovalMode(t *testing.T) {
 
 func TestRegisterPermission(t *testing.T) {
 	plain := registerStub(t, "perm_unclassified", "", nil)
-	if got, ok := PermissionOf(plain.def.Name); !ok || got != PermExec {
+	if got, ok := PermissionForTenant("", plain.def.Name); !ok || got != PermExec {
 		t.Errorf("unclassified tool permission = %q, %v; want %q", got, ok, PermExec)
 	}
 	read := registerPermStub(t, "perm_read_tier", PermRead, "r")
-	if got, _ := PermissionOf(read.def.Name); got != PermRead {
+	if got, _ := PermissionForTenant("", read.def.Name); got != PermRead {
 		t.Errorf("declared permission = %q, want %q", got, PermRead)
 	}
-	if _, ok := PermissionOf("perm_missing_tool"); ok {
-		t.Error("PermissionOf reported an unregistered tool")
+	if _, ok := PermissionForTenant("", "perm_missing_tool"); ok {
+		t.Error("PermissionForTenant reported an unregistered tool")
 	}
 	func() {
 		defer func() {
@@ -147,8 +147,8 @@ func TestApprovalModeMatrix(t *testing.T) {
 		for perm, stub := range stubs {
 			call := stubCall(stub, "c-"+string(perm))
 			if !prompts[perm] {
-				if res := ex.Run(context.Background(), call); res.Output != stub.out {
-					t.Errorf("%s: %s tool output = %q, want %q", mode, perm, res.Output, stub.out)
+				if res := ex.Run(context.Background(), call); res.Result.Output != stub.out {
+					t.Errorf("%s: %s tool output = %q, want %q", mode, perm, res.Result.Output, stub.out)
 				}
 				continue
 			}
@@ -160,8 +160,8 @@ func TestApprovalModeMatrix(t *testing.T) {
 			if _, err := ex.ResolveApproval(call.CallID, ApprovalDecision{Approved: true}); err != nil {
 				t.Fatalf("%s: resolve %s: %v", mode, perm, err)
 			}
-			if res := awaitResult(t, done); res.Output != stub.out {
-				t.Errorf("%s: approved %s tool output = %q, want %q", mode, perm, res.Output, stub.out)
+			if res := awaitResult(t, done); res.Result.Output != stub.out {
+				t.Errorf("%s: approved %s tool output = %q, want %q", mode, perm, res.Result.Output, stub.out)
 			}
 			if left := ex.PendingApprovals(); len(left) != 0 {
 				t.Errorf("%s: approvals left pending after resolve: %+v", mode, left)
@@ -184,7 +184,7 @@ func TestApprovalDenyReturnsToolError(t *testing.T) {
 		t.Errorf("resolution = %+v, want a denial of %s citing the reason", res, call.CallID)
 	}
 	got := awaitResult(t, done)
-	if got.CallID != call.CallID || !strings.HasPrefix(got.Output, "error:") || !strings.Contains(got.Output, "destructive") {
+	if got.Result.CallID != call.CallID || !strings.HasPrefix(got.Result.Output, "error:") || !strings.Contains(got.Result.Output, "destructive") {
 		t.Errorf("ToolResult = %+v, want an error result carrying the denial reason", got)
 	}
 	select {
@@ -198,8 +198,8 @@ func TestApprovalDenyReturnsToolError(t *testing.T) {
 	if _, err := ex.ResolveApproval(call.CallID, ApprovalDecision{Approved: true}); err != nil {
 		t.Fatalf("second resolve: %v", err)
 	}
-	if res := awaitResult(t, done); res.Output != "ran" {
-		t.Errorf("second call output = %q, want the tool to run once approved", res.Output)
+	if res := awaitResult(t, done); res.Result.Output != "ran" {
+		t.Errorf("second call output = %q, want the tool to run once approved", res.Result.Output)
 	}
 }
 
@@ -213,8 +213,8 @@ func TestApprovalRemember(t *testing.T) {
 		t.Fatalf("resolve: %v", err)
 	}
 	awaitResult(t, done)
-	if res := ex.Run(context.Background(), stubCall(sticky, "c-sticky-2")); res.Output != "wrote" {
-		t.Errorf("remembered approval: output = %q, want the tool to run without a prompt", res.Output)
+	if res := ex.Run(context.Background(), stubCall(sticky, "c-sticky-2")); res.Result.Output != "wrote" {
+		t.Errorf("remembered approval: output = %q, want the tool to run without a prompt", res.Result.Output)
 	}
 	if got := ex.RememberedTools(); !got[sticky.def.Name] {
 		t.Errorf("remembered tools = %v, want %q approved", got, sticky.def.Name)
@@ -225,11 +225,11 @@ func TestApprovalRemember(t *testing.T) {
 	if _, err := ex.ResolveApproval("c-denied-1", ApprovalDecision{Approved: false, Remember: true}); err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
-	if got := awaitResult(t, done); !strings.Contains(got.Output, "denied") {
-		t.Errorf("denied output = %q, want the denial", got.Output)
+	if got := awaitResult(t, done); !strings.Contains(got.Result.Output, "denied") {
+		t.Errorf("denied output = %q, want the denial", got.Result.Output)
 	}
-	if res := ex.Run(context.Background(), stubCall(denied, "c-denied-2")); !strings.Contains(res.Output, "denied") {
-		t.Errorf("remembered denial: output = %q, want the tool blocked without a prompt", res.Output)
+	if res := ex.Run(context.Background(), stubCall(denied, "c-denied-2")); !strings.Contains(res.Result.Output, "denied") {
+		t.Errorf("remembered denial: output = %q, want the tool blocked without a prompt", res.Result.Output)
 	}
 	select {
 	case args := <-denied.args:
@@ -264,14 +264,18 @@ func TestApprovalEvents(t *testing.T) {
 
 	requested := make(chan bus.Event[ApprovalRequest], 1)
 	resolved := make(chan bus.Event[ApprovalResolution], 1)
-	bus.Subscribe(b, string(EventApprovalRequested), func(_ context.Context, e bus.Event[ApprovalRequest]) error {
+	if _, err := bus.Subscribe(context.Background(), b, string(EventApprovalRequested), func(_ context.Context, e bus.Event[ApprovalRequest]) error {
 		requested <- e
 		return nil
-	})
-	bus.Subscribe(b, string(EventApprovalResolved), func(_ context.Context, e bus.Event[ApprovalResolution]) error {
+	}); err != nil {
+		t.Fatalf("Subscribe approval_requested: %v", err)
+	}
+	if _, err := bus.Subscribe(context.Background(), b, string(EventApprovalResolved), func(_ context.Context, e bus.Event[ApprovalResolution]) error {
 		resolved <- e
 		return nil
-	})
+	}); err != nil {
+		t.Fatalf("Subscribe approval_resolved: %v", err)
+	}
 	onRequested := make(chan ApprovalRequest, 1)
 	onResolved := make(chan ApprovalResolution, 1)
 	ctx := WithApprovalObserver(context.Background(), ApprovalObserver{
@@ -279,7 +283,7 @@ func TestApprovalEvents(t *testing.T) {
 		OnResolved:  func(r ApprovalResolution) { onResolved <- r },
 	})
 	call := ai.ToolCall{CallID: "c-events", Name: stub.def.Name, Arguments: `{"command": "ls"}`}
-	done := make(chan ai.ToolResult, 1)
+	done := make(chan RunResult, 1)
 	go func() { done <- ex.Run(ctx, call) }()
 
 	var req ApprovalRequest
@@ -333,10 +337,12 @@ func TestApprovalGatesAsyncBeforeSpawn(t *testing.T) {
 	}
 	stub := registerPermStub(t, "async_exec", PermExec, "background ok")
 	completed := make(chan Completed, 1)
-	bus.Subscribe(b, string(EventCompleted), func(_ context.Context, e bus.Event[Completed]) error {
+	if _, err := bus.Subscribe(context.Background(), b, string(EventCompleted), func(_ context.Context, e bus.Event[Completed]) error {
 		completed <- e.Payload
 		return nil
-	})
+	}); err != nil {
+		t.Fatalf("Subscribe completed: %v", err)
+	}
 	call := ai.ToolCall{CallID: "c-async", Name: stub.def.Name, Arguments: `{"command": "sleep", "async": true}`}
 
 	done := runPending(t, ex, call)
@@ -344,8 +350,8 @@ func TestApprovalGatesAsyncBeforeSpawn(t *testing.T) {
 		t.Fatalf("resolve: %v", err)
 	}
 	res := awaitResult(t, done)
-	if _, placeholder := AsyncPlaceholderInvocation(res.Output); placeholder || !strings.HasPrefix(res.Output, "error:") {
-		t.Errorf("denied async call = %q, want an error result instead of a placeholder", res.Output)
+	if res.IsAsync() || !strings.HasPrefix(res.Result.Output, "error:") {
+		t.Errorf("denied async call = %+v, want an error result instead of an async handoff", res)
 	}
 	select {
 	case c := <-completed:
@@ -364,10 +370,10 @@ func TestApprovalGatesAsyncBeforeSpawn(t *testing.T) {
 		t.Fatalf("second resolve: %v", err)
 	}
 	res = awaitResult(t, done)
-	inv, ok := AsyncPlaceholderInvocation(res.Output)
-	if !ok {
-		t.Fatalf("approved async call = %q, want the placeholder", res.Output)
+	if !res.IsAsync() {
+		t.Fatalf("approved async call = %+v, want async invocation ID", res)
 	}
+	inv := res.AsyncInvocationID
 	select {
 	case c := <-completed:
 		if c.InvocationID != inv || c.CallID != call.CallID || c.Failed || c.Output != "background ok" {
@@ -385,7 +391,7 @@ func TestApprovalCancelDropsPending(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	done := make(chan ai.ToolResult, 1)
+	done := make(chan RunResult, 1)
 	go func() { done <- ex.Run(ctx, call) }()
 	deadline := time.Now().Add(2 * time.Second)
 	for !hasPending(ex, call.CallID) {
@@ -396,7 +402,7 @@ func TestApprovalCancelDropsPending(t *testing.T) {
 	}
 	cancel()
 	res := awaitResult(t, done)
-	if !strings.Contains(res.Output, "context canceled") {
+	if !strings.Contains(res.Result.Output, "context canceled") {
 		t.Errorf("ToolResult = %+v, want the cancellation error", res)
 	}
 	if pending := ex.PendingApprovals(); len(pending) != 0 {
@@ -423,8 +429,8 @@ func TestApprovalSkipsInvalidCalls(t *testing.T) {
 	res := ex.Run(ctx, ai.ToolCall{
 		CallID: "c-invalid", Name: stub.def.Name, Arguments: `{"command": "x", "bogus": 1}`,
 	})
-	if !strings.HasPrefix(res.Output, "error:") || !strings.Contains(res.Output, "invalid arguments") {
-		t.Errorf("ToolResult = %q, want the validation error", res.Output)
+	if !strings.HasPrefix(res.Result.Output, "error:") || !strings.Contains(res.Result.Output, "invalid arguments") {
+		t.Errorf("ToolResult = %q, want the validation error", res.Result.Output)
 	}
 	if pending := ex.PendingApprovals(); len(pending) != 0 {
 		t.Errorf("invalid call parked as pending: %+v", pending)
@@ -449,8 +455,8 @@ func TestSetApprovalModeReleasesPending(t *testing.T) {
 	if err := ex.SetApprovalMode(ApprovalYolo); err != nil {
 		t.Fatalf("SetApprovalMode(yolo): %v", err)
 	}
-	if res := awaitResult(t, done); res.Output != "exec ok" {
-		t.Errorf("released call output = %q, want the tool to run", res.Output)
+	if res := awaitResult(t, done); res.Result.Output != "exec ok" {
+		t.Errorf("released call output = %q, want the tool to run", res.Result.Output)
 	}
 	if got := ex.RememberedTools(); len(got) != 0 {
 		t.Errorf("mode switch remembered a decision: %v", got)
@@ -470,7 +476,7 @@ func TestCancelApprovalsDeniesPending(t *testing.T) {
 
 	done := runPending(t, ex, call)
 	ex.CancelApprovals("agent session deleted")
-	if res := awaitResult(t, done); !strings.Contains(res.Output, "agent session deleted") {
+	if res := awaitResult(t, done); !strings.Contains(res.Result.Output, "agent session deleted") {
 		t.Errorf("ToolResult = %+v, want the teardown denial", res)
 	}
 	select {

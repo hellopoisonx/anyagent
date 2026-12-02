@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 
+	"anyagent/pkg/bus"
 	"anyagent/pkg/resource"
 )
 
@@ -250,5 +251,89 @@ func TestRegistryCapabilityDispatch(t *testing.T) {
 	}
 	if _, err := reg.Exec(ctx, "readonly://x", resource.ExecRequest{Command: "ls"}); !errors.Is(err, resource.ErrUnsupported) {
 		t.Errorf("Exec unsupported err = %v, want ErrUnsupported", err)
+	}
+}
+
+func TestContextHelpers(t *testing.T) {
+	var nilCtx context.Context
+	if got := resource.ScopeFrom(nilCtx); got != (resource.Scope{}) {
+		t.Errorf("ScopeFrom(nil) = %+v, want zero Scope", got)
+	}
+	if got := resource.WorkspaceFrom(nilCtx); got != "" {
+		t.Errorf("WorkspaceFrom(nil) = %q, want empty", got)
+	}
+	if got := resource.TenantIDFrom(nilCtx); got != "" {
+		t.Errorf("TenantIDFrom(nil) = %q, want empty", got)
+	}
+	if got := resource.AgentIDFrom(nilCtx); got != "" {
+		t.Errorf("AgentIDFrom(nil) = %q, want empty", got)
+	}
+	if b, ok := resource.BusFrom(nilCtx); ok || b != nil {
+		t.Errorf("BusFrom(nil) = (%v, %v), want (nil, false)", b, ok)
+	}
+
+	b := bus.New()
+	defer b.Close()
+
+	// Context helpers merge cleanly into Scope.
+	ctx := resource.WithBus(context.Background(), b)
+	ctx = resource.WithWorkspace(ctx, "/work")
+	ctx = resource.WithTenantID(ctx, "tenant-42")
+	ctx = resource.WithAgentID(ctx, "agt-9")
+
+	want := resource.Scope{
+		TenantID:  "tenant-42",
+		AgentID:   "agt-9",
+		Workspace: "/work",
+		Bus:       b,
+	}
+	if got := resource.ScopeFrom(ctx); got != want {
+		t.Errorf("ScopeFrom = %+v, want %+v", got, want)
+	}
+	if got := resource.WorkspaceFrom(ctx); got != "/work" {
+		t.Errorf("WorkspaceFrom = %q, want /work", got)
+	}
+	if got := resource.TenantIDFrom(ctx); got != "tenant-42" {
+		t.Errorf("TenantIDFrom = %q, want tenant-42", got)
+	}
+	if got := resource.AgentIDFrom(ctx); got != "agt-9" {
+		t.Errorf("AgentIDFrom = %q, want agt-9", got)
+	}
+	if got, ok := resource.BusFrom(ctx); !ok || got != b {
+		t.Errorf("BusFrom = (%v, %v), want (%v, true)", got, ok, b)
+	}
+
+	// Direct WithScope bundles all fields in one attach and BusFrom reads Scope.Bus.
+	scoped := resource.WithScope(context.Background(), want)
+	if got := resource.ScopeFrom(scoped); got != want {
+		t.Errorf("ScopeFrom(WithScope) = %+v, want %+v", got, want)
+	}
+	if got, ok := resource.BusFrom(scoped); !ok || got != b {
+		t.Errorf("BusFrom(WithScope) = (%v, %v), want (%v, true)", got, ok, b)
+	}
+
+	// WithBus attached after a partial Scope preserves existing Scope fields.
+	lateBus := resource.WithBus(resource.WithAgentID(context.Background(), "agt-late"), b)
+	if got, ok := resource.BusFrom(lateBus); !ok || got != b {
+		t.Errorf("BusFrom(late WithBus) = (%v, %v), want (%v, true)", got, ok, b)
+	}
+	if got := resource.AgentIDFrom(lateBus); got != "agt-late" {
+		t.Errorf("AgentIDFrom(late WithBus) = %q, want agt-late", got)
+	}
+}
+
+func TestLinkStringAndFormatEdgeCases(t *testing.T) {
+	if got := resource.Format("FILE", "a/b.txt"); got != "file://a/b.txt" {
+		t.Errorf("Format = %q, want file://a/b.txt", got)
+	}
+	link, err := resource.Parse("MANIFEST://call_1?limit=10&offset=2#frag")
+	if err != nil {
+		t.Fatalf("Parse error = %v", err)
+	}
+	if got, want := link.String(), "manifest://call_1?limit=10&offset=2#frag"; got != want {
+		t.Errorf("Link.String() = %q, want %q", got, want)
+	}
+	if _, err := resource.Normalize("plain.txt", "1bad"); !errors.Is(err, resource.ErrInvalidLink) {
+		t.Errorf("Normalize with invalid defaultType err = %v, want ErrInvalidLink", err)
 	}
 }

@@ -34,6 +34,9 @@ type Writer interface {
 	Write(ctx context.Context, link Link, content string) (Result, error)
 }
 
+// Optional capability extensions implemented by schemes that support
+// structured edit, glob, grep, or command execution beyond Resolver/Writer.
+
 type EditRequest struct {
 	Old string `json:"old"`
 	New string `json:"new"`
@@ -255,48 +258,23 @@ func Lookup(typ string) (Resolver, bool) { return defaultRegistry.Lookup(typ) }
 
 func Types() []string { return defaultRegistry.Types() }
 
-func Resolve(ctx context.Context, raw string) (Result, error) {
-	return defaultRegistry.Resolve(ctx, raw)
-}
-
 func ResolveLink(ctx context.Context, link Link) (Result, error) {
 	return defaultRegistry.ResolveLink(ctx, link)
 }
-
-func Write(ctx context.Context, raw, content string) (Result, error) {
-	return defaultRegistry.Write(ctx, raw, content)
-}
-
 func WriteLink(ctx context.Context, link Link, content string) (Result, error) {
 	return defaultRegistry.WriteLink(ctx, link, content)
-}
-
-func Edit(ctx context.Context, raw string, req EditRequest) (Result, error) {
-	return defaultRegistry.Edit(ctx, raw, req)
 }
 
 func EditLink(ctx context.Context, link Link, req EditRequest) (Result, error) {
 	return defaultRegistry.EditLink(ctx, link, req)
 }
 
-func Glob(ctx context.Context, raw string, req GlobRequest) (Result, error) {
-	return defaultRegistry.Glob(ctx, raw, req)
-}
-
 func GlobLink(ctx context.Context, link Link, req GlobRequest) (Result, error) {
 	return defaultRegistry.GlobLink(ctx, link, req)
 }
 
-func Grep(ctx context.Context, raw string, req GrepRequest) (Result, error) {
-	return defaultRegistry.Grep(ctx, raw, req)
-}
-
 func GrepLink(ctx context.Context, link Link, req GrepRequest) (Result, error) {
 	return defaultRegistry.GrepLink(ctx, link, req)
-}
-
-func Exec(ctx context.Context, raw string, req ExecRequest) (Result, error) {
-	return defaultRegistry.Exec(ctx, raw, req)
 }
 
 func ExecLink(ctx context.Context, link Link, req ExecRequest) (Result, error) {

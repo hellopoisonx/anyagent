@@ -17,9 +17,13 @@ func TestTrackFollowsToolCompletion(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
 
-	tr := NewTrack(b, "ag1")
+	tr, err := NewTrack(b, "ag1")
+	if err != nil {
+		t.Fatalf("NewTrack: %v", err)
+	}
+	defer tr.Close()
 
-	if _, err := bus.Publish(b, context.Background(), tools.EventCompleted, "ag1",
+	if _, err := bus.Publish(context.Background(), b, tools.EventCompleted, "ag1",
 		tools.Completed{InvocationID: "inv_1", CallID: "c1", Name: "bash", Output: "done"}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
@@ -53,19 +57,27 @@ func TestTrackHoldsCompletionUntilTurnCloses(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
 
-	tr := NewTrack(b, "ag1")
-	tr.Exec(userOp(ai.Message{Role: ai.RoleUser, Content: "run it"}))
-	tr.Exec(ModelOp(ai.ToolCall{CallID: "c1", Name: "glob", Arguments: "{}"}))
-	tr.Exec(ToolResultOp(ai.ToolResult{CallID: "c1", Output: "async invocation inv_1 accepted"}))
+	tr, err := NewTrack(b, "ag1")
+	if err != nil {
+		t.Fatalf("NewTrack: %v", err)
+	}
+	defer tr.Close()
+
+	ctx := context.Background()
+	tr.ExecContext(ctx, UserOp("run it"))
+	tr.ExecContext(ctx, ModelOp(ai.ToolCall{CallID: "c1", Name: "glob", Arguments: "{}"}))
+	tr.ExecContext(ctx, ToolResultOp(ai.ToolResult{CallID: "c1", Output: "async accepted"}, "inv_1"))
 
 	// The probe subscribes after the track, so observing the event means
 	// the track's handler has already run.
 	probe := make(chan struct{}, 1)
-	bus.Subscribe(b, string(tools.EventCompleted), func(_ context.Context, e bus.Event[tools.Completed]) error {
+	if _, err := bus.Subscribe(ctx, b, string(tools.EventCompleted), func(_ context.Context, e bus.Event[tools.Completed]) error {
 		probe <- struct{}{}
 		return nil
-	})
-	if _, err := bus.Publish(b, context.Background(), tools.EventCompleted, "ag1",
+	}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	if _, err := bus.Publish(ctx, b, tools.EventCompleted, "ag1",
 		tools.Completed{InvocationID: "inv_1", CallID: "c1", Name: "glob", Output: "a.sh"}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
@@ -78,7 +90,7 @@ func TestTrackHoldsCompletionUntilTurnCloses(t *testing.T) {
 		t.Errorf("PendingNotifications = %d, want 1", n)
 	}
 
-	tr.Exec(ModelOp(ai.Message{Role: ai.RoleAssistant, Content: "waiting"}))
+	tr.ExecContext(ctx, ModelOp(ai.Message{Role: ai.RoleAssistant, Content: "waiting"}))
 	path := tr.Path()
 	if len(path) != 5 {
 		t.Fatalf("chain length = %d, want 5 (notification flushed behind the assistant message)", len(path))
@@ -105,7 +117,7 @@ func TestTrackHoldsCompletionUntilTurnCloses(t *testing.T) {
 		t.Errorf("PendingNotifications after flush = %d, want 1", n)
 	}
 	// The model's next answer (a new assistant message) consumes it.
-	tr.Exec(ModelOp(ai.Message{Role: ai.RoleAssistant, Content: "final"}))
+	tr.ExecContext(ctx, ModelOp(ai.Message{Role: ai.RoleAssistant, Content: "final"}))
 	if n := tr.PendingNotifications(); n != 0 {
 		t.Errorf("PendingNotifications after answer = %d, want 0", n)
 	}
@@ -118,16 +130,24 @@ func TestTrackAppendsCompletionAfterClosedTurn(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
 
-	tr := NewTrack(b, "ag1")
-	tr.Exec(userOp(ai.Message{Role: ai.RoleUser, Content: "hi"}))
-	tr.Exec(ModelOp(ai.Message{Role: ai.RoleAssistant, Content: "answer"}))
+	tr, err := NewTrack(b, "ag1")
+	if err != nil {
+		t.Fatalf("NewTrack: %v", err)
+	}
+	defer tr.Close()
+
+	ctx := context.Background()
+	tr.ExecContext(ctx, UserOp("hi"))
+	tr.ExecContext(ctx, ModelOp(ai.Message{Role: ai.RoleAssistant, Content: "answer"}))
 
 	probe := make(chan struct{}, 1)
-	bus.Subscribe(b, string(tools.EventCompleted), func(_ context.Context, e bus.Event[tools.Completed]) error {
+	if _, err := bus.Subscribe(ctx, b, string(tools.EventCompleted), func(_ context.Context, e bus.Event[tools.Completed]) error {
 		probe <- struct{}{}
 		return nil
-	})
-	if _, err := bus.Publish(b, context.Background(), tools.EventCompleted, "ag1",
+	}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	if _, err := bus.Publish(ctx, b, tools.EventCompleted, "ag1",
 		tools.Completed{InvocationID: "inv_2", CallID: "c2", Name: "bash", Output: "done"}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
@@ -145,51 +165,112 @@ func TestTrackAppendsCompletionAfterClosedTurn(t *testing.T) {
 	}
 }
 
-// TestPendingCallIDs: the status-bar ID list covers exactly the invocations
-// whose results the model has not received — placeholders folded with their
-// completion still in flight, and outcomes held back mid-turn. Once the
-// completion folds and flushes behind the closing assistant message the
-// list is empty, even though PendingNotifications still counts the
-// undelivered notification.
-func TestPendingCallIDs(t *testing.T) {
+// TestPendingInvocationIDs: the status-bar ID list covers exactly the
+// invocations whose results the model has not received — placeholders folded
+// with their completion still in flight, and outcomes held back mid-turn. Once
+// the completion folds and flushes behind the closing assistant message the
+// list is empty, even though PendingNotifications still counts the undelivered
+// notification.
+func TestPendingInvocationIDs(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
 
-	tr := NewTrack(b, "ag1")
-	tr.Exec(userOp(ai.Message{Role: ai.RoleUser, Content: "hi"}))
+	tr, err := NewTrack(b, "ag1")
+	if err != nil {
+		t.Fatalf("NewTrack: %v", err)
+	}
+	defer tr.Close()
 
-	// Phase 1: the model made an async call; the placeholder is folded but
-	// the completion event has not landed yet (still running or in flight).
-	inv := tools.AsyncPlaceholderOutput("inv_x1")
-	tr.Exec(ToolResultOp(ai.ToolResult{CallID: "c1", Output: inv}))
-	if got := tr.PendingCallIDs(); len(got) != 1 || got[0] != "inv_x1" {
-		t.Fatalf("PendingCallIDs = %v, want [inv_x1] while the completion is in flight", got)
+	ctx := context.Background()
+	tr.ExecContext(ctx, UserOp("hi"))
+
+	// Phase 1: the model made an async call; the placeholder is folded with its
+	// typed invocation ID while the completion event has not landed yet.
+	tr.ExecContext(ctx, ToolResultOp(ai.ToolResult{CallID: "c1", Output: "async accepted"}, "inv_x1"))
+	if got := tr.PendingInvocationIDs(); len(got) != 1 || got[0] != "inv_x1" {
+		t.Fatalf("PendingInvocationIDs = %v, want [inv_x1] while the completion is in flight", got)
 	}
 
 	// Phase 2: the completion arrives mid-turn and is held back; the
-	// invocation must still be listed exactly once (moved open → held).
+	// invocation must still be listed exactly once (moved open -> held).
 	probe := make(chan struct{}, 1)
-	bus.Subscribe(b, string(tools.EventCompleted), func(_ context.Context, e bus.Event[tools.Completed]) error {
+	if _, err := bus.Subscribe(ctx, b, string(tools.EventCompleted), func(_ context.Context, e bus.Event[tools.Completed]) error {
 		probe <- struct{}{}
 		return nil
-	})
-	if _, err := bus.Publish(b, context.Background(), tools.EventCompleted, "ag1",
+	}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	if _, err := bus.Publish(ctx, b, tools.EventCompleted, "ag1",
 		tools.Completed{InvocationID: "inv_x1", CallID: "c1", Name: "bash", Output: "done"}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 	<-probe
-	if got := tr.PendingCallIDs(); len(got) != 1 || got[0] != "inv_x1" {
-		t.Errorf("PendingCallIDs = %v, want [inv_x1] while held back", got)
+	if got := tr.PendingInvocationIDs(); len(got) != 1 || got[0] != "inv_x1" {
+		t.Errorf("PendingInvocationIDs = %v, want [inv_x1] while held back", got)
 	}
 
 	// Phase 3: closing the turn flushes it behind the assistant message;
 	// the list empties, the notification awaits the next assemble.
-	tr.Exec(ModelOp(ai.Message{Role: ai.RoleAssistant, Content: "waiting"}))
-	if got := tr.PendingCallIDs(); len(got) != 0 {
-		t.Errorf("PendingCallIDs after flush = %v, want empty", got)
+	tr.ExecContext(ctx, ModelOp(ai.Message{Role: ai.RoleAssistant, Content: "waiting"}))
+	if got := tr.PendingInvocationIDs(); len(got) != 0 {
+		t.Errorf("PendingInvocationIDs after flush = %v, want empty", got)
 	}
 	if n := tr.PendingNotifications(); n != 1 {
 		t.Errorf("PendingNotifications after flush = %d, want 1", n)
+	}
+}
+
+// TestTrackFastAsyncCompletionRace reproduces an async tool completing and
+// publishing tools.EventCompleted BEFORE ToolResultOp records the placeholder
+// invocation ID in Track.open. The invocation ID must never leak in Track.open.
+func TestTrackFastAsyncCompletionRace(t *testing.T) {
+	b := bus.New()
+	defer b.Close()
+
+	tr, err := NewTrack(b, "ag1")
+	if err != nil {
+		t.Fatalf("NewTrack: %v", err)
+	}
+	defer tr.Close()
+
+	ctx := context.Background()
+	tr.ExecContext(ctx, UserOp("run fast"))
+	tr.ExecContext(ctx, ModelOp(ai.ToolCall{CallID: "c_fast", Name: "bash", Arguments: `{"async":true}`}))
+
+	// Completion arrives BEFORE ToolResultOp executes.
+	probe := make(chan struct{}, 1)
+	if _, err := bus.Subscribe(ctx, b, string(tools.EventCompleted), func(_ context.Context, _ bus.Event[tools.Completed]) error {
+		probe <- struct{}{}
+		return nil
+	}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	if _, err := bus.Publish(ctx, b, tools.EventCompleted, "ag1",
+		tools.Completed{InvocationID: "inv_fast", CallID: "c_fast", Name: "bash", Output: "instant"}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	<-probe
+
+	// Now the loop records the placeholder ToolResult with the same invocation ID.
+	tr.ExecContext(ctx, ToolResultOp(ai.ToolResult{CallID: "c_fast", Output: "async accepted"}, "inv_fast"))
+
+	// Must appear exactly once (held in pending, not duplicated into open).
+	if got := tr.PendingInvocationIDs(); len(got) != 1 || got[0] != "inv_fast" {
+		t.Fatalf("PendingInvocationIDs mid-turn = %v, want [inv_fast]", got)
+	}
+
+	// Closing the turn flushes the held notification and empties PendingInvocationIDs.
+	tr.ExecContext(ctx, ModelOp(ai.Message{Role: ai.RoleAssistant, Content: "waiting"}))
+	if got := tr.PendingInvocationIDs(); len(got) != 0 {
+		t.Fatalf("PendingInvocationIDs after close = %v, want empty (leaked in open)", got)
+	}
+	if n := tr.PendingNotifications(); n != 1 {
+		t.Errorf("PendingNotifications = %d, want 1", n)
+	}
+	path := tr.Path()
+	last, ok := path[len(path)-1].Payload.(ai.Message)
+	if !ok || last.Role != ai.RoleNotification || !strings.Contains(last.Content, "inv_fast") || !strings.Contains(last.Content, "instant") {
+		t.Errorf("last checkpoint = %#v, want flushed notification for inv_fast", path[len(path)-1].Payload)
 	}
 }
 
@@ -201,15 +282,21 @@ func TestTrackIgnoresOtherAgentsToolCompletion(t *testing.T) {
 	b := bus.New()
 	defer b.Close()
 
-	tr := NewTrack(b, "ag1")
+	tr, err := NewTrack(b, "ag1")
+	if err != nil {
+		t.Fatalf("NewTrack: %v", err)
+	}
+	defer tr.Close()
 
 	delivered := make(chan struct{}, 1)
-	bus.Subscribe(b, string(tools.EventCompleted), func(_ context.Context, e bus.Event[tools.Completed]) error {
+	if _, err := bus.Subscribe(context.Background(), b, string(tools.EventCompleted), func(_ context.Context, e bus.Event[tools.Completed]) error {
 		delivered <- struct{}{}
 		return nil
-	})
+	}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
 
-	if _, err := bus.Publish(b, context.Background(), tools.EventCompleted, "ag2",
+	if _, err := bus.Publish(context.Background(), b, tools.EventCompleted, "ag2",
 		tools.Completed{InvocationID: "inv_9", CallID: "c9", Name: "bash", Output: "intruder"}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}

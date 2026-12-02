@@ -1,48 +1,111 @@
 package checkpoint
 
 import (
-	"archive/tar"
-	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"anyagent/pkg/agent"
 	"anyagent/pkg/bus"
-	"anyagent/pkg/ctxmgr"
+	"anyagent/pkg/ctxmgr/event"
 )
 
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func awaitEvent[T any](t *testing.T, ch <-chan T, desc string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", desc)
+		var zero T
+		return zero
+	}
+}
+
+func subscribeEvents[T any](t *testing.T, ctx context.Context, b *bus.Bus, evType bus.Type) chan bus.Event[T] {
+	t.Helper()
+	ch := make(chan bus.Event[T], 8)
+	if _, err := bus.Subscribe(ctx, b, string(evType), func(_ context.Context, e bus.Event[T]) error {
+		ch <- e
+		return nil
+	}); err != nil {
+		t.Fatalf("Subscribe(%s): %v", evType, err)
+	}
+	return ch
+}
+
+func (s *Service) pendingCheckpointID(tenantID string) uint64 {
+	s.mu.Lock()
+	lane := s.lanes[tenantID]
+	s.mu.Unlock()
+	if lane == nil {
+		return 0
+	}
+	lane.mu.Lock()
+	defer lane.mu.Unlock()
+	if lane.latestPending == nil {
+		return 0
+	}
+	return lane.latestPending.ev.CheckpointID
+}
+
+func (s *Service) hasLane(tenantID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.lanes[tenantID]
+	return ok
+}
+
+type stubBackend struct {
+	checkpointFn func(ctx context.Context, target Target, meta UploadMeta) (Stored, error)
+	restoreFn    func(ctx context.Context, target Target) (Restored, bool, error)
+	stageFn      func(ctx context.Context, target Target, generation uint64) (StagedRestore, bool, error)
+}
+
+func (b stubBackend) Checkpoint(ctx context.Context, target Target, meta UploadMeta) (Stored, error) {
+	if b.checkpointFn != nil {
+		return b.checkpointFn(ctx, target, meta)
+	}
+	return Stored{}, nil
+}
+
+func (b stubBackend) Restore(ctx context.Context, target Target) (Restored, bool, error) {
+	if b.restoreFn != nil {
+		return b.restoreFn(ctx, target)
+	}
+	return Restored{}, false, nil
+}
+
+func (b stubBackend) Stage(ctx context.Context, target Target, generation uint64) (StagedRestore, bool, error) {
+	if b.stageFn != nil {
+		return b.stageFn(ctx, target, generation)
+	}
+	return StagedRestore{}, false, nil
+}
+
 func TestCheckpointServiceEndToEndAndCoalescing(t *testing.T) {
-	var (
-		uploadsMu sync.Mutex
-		uploads   = map[string][]byte{}
-	)
-	weed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPut {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		data, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		uploadsMu.Lock()
-		uploads[r.URL.Path] = data
-		uploadsMu.Unlock()
-		w.WriteHeader(http.StatusCreated)
-	}))
-	defer weed.Close()
+	store, getObj := newTestSeaweedStoreWithLookup(t, "/anyagent-ckpts")
 
 	var (
 		callsMu   sync.Mutex
@@ -52,7 +115,6 @@ func TestCheckpointServiceEndToEndAndCoalescing(t *testing.T) {
 		hitFirst  = make(chan struct{})
 		firstOnce sync.Once
 	)
-
 	dumper := NewRunscDumper(RunscConfig{
 		Binary:      "runsc",
 		RootArgs:    []string{"--root=/run/containerd/runsc/k8s.io"},
@@ -89,19 +151,14 @@ func TestCheckpointServiceEndToEndAndCoalescing(t *testing.T) {
 		},
 	})
 
-	uploader, err := NewSeaweedUploader(SeaweedConfig{
-		FilerURL: weed.URL,
-		Prefix:   "/anyagent-ckpts",
-	})
+	backend, err := NewLocalBackend(LocalBackendConfig{Dumper: dumper, Store: store})
 	if err != nil {
-		t.Fatalf("NewSeaweedUploader: %v", err)
+		t.Fatalf("NewLocalBackend: %v", err)
 	}
-
 	svc, err := NewService(Options{
-		Dumper:   dumper,
-		Uploader: uploader,
-		Resolver: func(_ context.Context, tenantID, _ string) (string, error) {
-			return "gvisor-sandbox-" + tenantID, nil
+		Backend: backend,
+		TargetResolver: func(_ context.Context, tenantID, agentID string) (Target, error) {
+			return Target{TenantID: tenantID, AgentID: agentID, ContainerID: "gvisor-sandbox-" + tenantID}, nil
 		},
 	})
 	if err != nil {
@@ -113,55 +170,38 @@ func TestCheckpointServiceEndToEndAndCoalescing(t *testing.T) {
 	defer buses.Close()
 	svc.AttachManager(buses)
 
-	tb := buses.Bus("acme")
-	storedCh := make(chan bus.Event[Stored], 8)
-	bus.Subscribe(tb, string(EventStored), func(_ context.Context, e bus.Event[Stored]) error {
-		storedCh <- e
-		return nil
-	})
-
-	ag := agent.New("acme", "agt-1", tb)
-	tr := ctxmgr.NewTrack(tb, "agt-1")
-
 	ctx := context.Background()
-	if err := ag.EmitInstructions(ctx, "base rules"); err != nil {
-		t.Fatalf("EmitInstructions: %v", err)
-	}
+	tb := buses.Bus("acme")
+	storedCh := subscribeEvents[Stored](t, ctx, tb, EventStored)
 
-	// Wait until checkpoint #1 enters runsc, then fire 3 more context events
-	// while #1 is in flight so they coalesce into a single follow-up (#4).
-	select {
-	case <-hitFirst:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for first runsc invocation")
+	if _, err := bus.Publish(ctx, tb, event.EventContextCheckpointed, "agt-1", event.ContextCheckpointed{
+		CheckpointID: 1, OpType: event.OpSystem,
+	}); err != nil {
+		t.Fatalf("Publish checkpoint #1: %v", err)
 	}
+	awaitEvent(t, hitFirst, "first runsc invocation")
 
-	for _, msg := range []string{"u1", "u2", "u3"} {
-		if err := ag.EmitUserInput(ctx, msg); err != nil {
-			t.Fatalf("EmitUserInput(%q): %v", msg, err)
+	for id := uint64(2); id <= 4; id++ {
+		if _, err := bus.Publish(ctx, tb, event.EventContextCheckpointed, "agt-1", event.ContextCheckpointed{
+			CheckpointID: id, OpType: event.OpUser, Head: id == 4,
+		}); err != nil {
+			t.Fatalf("Publish checkpoint #%d: %v", id, err)
 		}
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for len(tr.Path()) < 4 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	// Give EventContextCheckpointed #2..#4 a brief moment to coalesce into pending.
-	time.Sleep(25 * time.Millisecond)
+	waitForCondition(t, 2*time.Second, "pending checkpoint #4 coalesced", func() bool {
+		return svc.pendingCheckpointID("acme") == 4
+	})
 	close(gateFirst)
 
-	var stored []Stored
-	for range 2 {
-		select {
-		case ev := <-storedCh:
-			stored = append(stored, ev.Payload)
-		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out waiting for stored checkpoints; got %+v", stored)
-		}
+	stored := []Stored{
+		awaitEvent(t, storedCh, "stored checkpoint #1").Payload,
+		awaitEvent(t, storedCh, "stored checkpoint #4").Payload,
 	}
-
 	if stored[0].CheckpointID != 1 || stored[1].CheckpointID != 4 {
-		t.Fatalf("stored CheckpointIDs = [%d, %d], want [1, 4] (intermediate burst coalesced)",
-			stored[0].CheckpointID, stored[1].CheckpointID)
+		t.Fatalf("stored CheckpointIDs = [%d, %d], want [1, 4]", stored[0].CheckpointID, stored[1].CheckpointID)
+	}
+	if stored[1].OpType != event.OpUser {
+		t.Errorf("stored[1].OpType = %q, want %q", stored[1].OpType, event.OpUser)
 	}
 
 	callsMu.Lock()
@@ -173,12 +213,9 @@ func TestCheckpointServiceEndToEndAndCoalescing(t *testing.T) {
 	}
 	for i, args := range runscArgs {
 		for _, wantFlag := range []string{
-			"--root=/run/containerd/runsc/k8s.io",
-			"checkpoint",
-			"--leave-running",
-			"--exclude-committed-zero-pages",
-			"--compression=none",
-			"gvisor-sandbox-acme",
+			"--root=/run/containerd/runsc/k8s.io", "checkpoint",
+			"--leave-running", "--exclude-committed-zero-pages",
+			"--compression=none", "gvisor-sandbox-acme",
 		} {
 			if !slices.Contains(args, wantFlag) {
 				t.Errorf("runsc call %d args %v missing %q", i, args, wantFlag)
@@ -187,138 +224,166 @@ func TestCheckpointServiceEndToEndAndCoalescing(t *testing.T) {
 	}
 	callsMu.Unlock()
 
-	uploadsMu.Lock()
-	rawTar := uploads["/anyagent-ckpts/acme/agt-1/ckpt-000004.tar.gz"]
-	rawLatest := uploads["/anyagent-ckpts/acme/agt-1/latest.json"]
-	uploadsMu.Unlock()
-
+	rawTar := getObj("/anyagent-ckpts/acme/agt-1/ckpt-000004.tar.gz")
 	if len(rawTar) == 0 {
 		t.Fatal("missing uploaded ckpt-000004.tar.gz in SeaweedFS")
 	}
 	files := readTarGZ(t, rawTar)
-	if string(files["checkpoint.img"]) != "kernel-state" || string(files["pages.img"]) != "non-zero-pages" {
-		t.Fatalf("tar.gz entries = %v, want checkpoint.img and pages.img", files)
+	if string(files["memory/checkpoint.img"]) != "kernel-state" || string(files["memory/pages.img"]) != "non-zero-pages" {
+		t.Fatalf("tar.gz entries = %v, want memory/checkpoint.img and memory/pages.img", files)
 	}
 
 	var latest LatestManifest
-	if err := json.Unmarshal(rawLatest, &latest); err != nil {
+	if err := json.Unmarshal(getObj("/anyagent-ckpts/acme/agt-1/latest.json"), &latest); err != nil {
 		t.Fatalf("decode latest.json: %v", err)
 	}
 	if latest.CheckpointID != 4 || latest.ContainerID != "gvisor-sandbox-acme" {
 		t.Errorf("latest.json = %+v, want checkpoint 4 for gvisor-sandbox-acme", latest)
 	}
+	waitForCondition(t, 2*time.Second, "idle lane deleted", func() bool { return !svc.hasLane("acme") })
 }
 
-func readTarGZ(t *testing.T, data []byte) map[string][]byte {
-	t.Helper()
-	gz, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
-		t.Fatalf("gzip.NewReader: %v", err)
-	}
-	defer gz.Close()
-	tr := tar.NewReader(gz)
-	out := map[string][]byte{}
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			return out
-		}
-		if err != nil {
-			t.Fatalf("tar.Next: %v", err)
-		}
-		b, err := io.ReadAll(tr)
-		if err != nil {
-			t.Fatalf("read tar entry %s: %v", hdr.Name, err)
-		}
-		out[hdr.Name] = b
-	}
-}
-
-func TestSeaweedRestoreLatestAndExtractSafety(t *testing.T) {
+func TestCloseTenantPreservesActiveLaneSerialization(t *testing.T) {
+	ctx := context.Background()
 	var (
-		mu      sync.Mutex
-		objects = map[string][]byte{}
+		inFlight      atomic.Int32
+		maxConcurrent atomic.Int32
+		hitFirst      = make(chan struct{})
+		gateFirst     = make(chan struct{})
+		firstOnce     sync.Once
 	)
-	weed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodPut:
-			data, err := io.ReadAll(r.Body)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			mu.Lock()
-			objects[r.URL.Path] = data
-			mu.Unlock()
-			w.WriteHeader(http.StatusCreated)
-		case http.MethodGet:
-			mu.Lock()
-			data, ok := objects[r.URL.Path]
-			mu.Unlock()
-			if !ok {
-				http.Error(w, "not found", http.StatusNotFound)
-				return
-			}
-			_, _ = w.Write(data)
-		default:
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		}
-	}))
-	defer weed.Close()
-
-	store, err := NewSeaweedUploader(SeaweedConfig{
-		FilerURL: weed.URL,
-		Prefix:   "/ckpts",
-		WorkDir:  t.TempDir(),
-	})
-	if err != nil {
-		t.Fatalf("NewSeaweedUploader: %v", err)
-	}
-
-	var (
-		restoreMu   sync.Mutex
-		restoreArgs []string
-		restoredImg string
-	)
-	restorer := NewRunscRestorer(RunscConfig{
-		Binary:   "runsc",
-		RootArgs: []string{"--root=/run/containerd/runsc/k8s.io"},
-		Bundle:   "/var/run/bundle",
-		Runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
-			if name != "runsc" {
-				t.Errorf("binary = %q, want runsc", name)
-			}
-			var imgDir string
-			for _, a := range args {
-				if after, ok := strings.CutPrefix(a, "--image-path="); ok {
-					imgDir = after
+	svc, err := NewService(Options{
+		Backend: stubBackend{
+			checkpointFn: func(_ context.Context, target Target, meta UploadMeta) (Stored, error) {
+				cur := inFlight.Add(1)
+				defer inFlight.Add(-1)
+				for prev := maxConcurrent.Load(); cur > prev; prev = maxConcurrent.Load() {
+					if maxConcurrent.CompareAndSwap(prev, cur) {
+						break
+					}
 				}
-			}
-			ckptBytes, err := os.ReadFile(filepath.Join(imgDir, "checkpoint.img"))
-			if err != nil {
-				return nil, err
-			}
-			restoreMu.Lock()
-			restoreArgs = append([]string(nil), args...)
-			restoredImg = string(ckptBytes)
-			restoreMu.Unlock()
-			return []byte("restored"), nil
+				if meta.CheckpointID == 1 {
+					firstOnce.Do(func() { close(hitFirst); <-gateFirst })
+				}
+				return Stored{
+					ImageMeta:   ImageMeta{CheckpointID: meta.CheckpointID, OpType: meta.OpType},
+					ContainerID: target.ContainerID,
+				}, nil
+			},
+		},
+		TargetResolver: func(_ context.Context, tenantID, agentID string) (Target, error) {
+			return Target{TenantID: tenantID, AgentID: agentID, ContainerID: "cid-" + tenantID}, nil
 		},
 	})
-	dumper := NewRunscDumper(RunscConfig{
-		WorkDir: t.TempDir(),
-		Runner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
-			return nil, nil
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	b1 := bus.New()
+	defer b1.Close()
+	unsub1 := svc.AttachTenant("t-serial", b1)
+
+	if _, err := bus.Publish(ctx, b1, event.EventContextCheckpointed, "a1", event.ContextCheckpointed{CheckpointID: 1, OpType: event.OpUser}); err != nil {
+		t.Fatal(err)
+	}
+	awaitEvent(t, hitFirst, "checkpoint #1")
+
+	if _, err := bus.Publish(ctx, b1, event.EventContextCheckpointed, "a1", event.ContextCheckpointed{CheckpointID: 2, OpType: event.OpUser}); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, "pending #2 queued", func() bool { return svc.pendingCheckpointID("t-serial") == 2 })
+
+	// CloseTenant clears pending #2 but keeps the running lane so reattach stays serialized.
+	svc.CloseTenant("t-serial")
+	if svc.pendingCheckpointID("t-serial") != 0 || !svc.hasLane("t-serial") {
+		t.Fatalf("after CloseTenant: pending=%d hasLane=%v, want 0/true", svc.pendingCheckpointID("t-serial"), svc.hasLane("t-serial"))
+	}
+
+	b2 := bus.New()
+	defer b2.Close()
+	svc.AttachTenant("t-serial", b2)
+	unsub1()
+	if svc.tenantBus("t-serial") != b2 {
+		t.Fatal("stale unsub detached newer tenant bus")
+	}
+
+	storedCh := subscribeEvents[Stored](t, ctx, b2, EventStored)
+
+	if _, err := bus.Publish(ctx, b2, event.EventContextCheckpointed, "a1", event.ContextCheckpointed{CheckpointID: 3, OpType: event.OpModel}); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 2*time.Second, "pending #3 queued on active lane", func() bool { return svc.pendingCheckpointID("t-serial") == 3 })
+	close(gateFirst)
+
+	if st := awaitEvent(t, storedCh, "#3 on reattached bus").Payload; st.CheckpointID != 3 {
+		t.Fatalf("b2 EventStored CheckpointID = %d, want 3", st.CheckpointID)
+	}
+	if maxConcurrent.Load() != 1 {
+		t.Fatalf("max concurrent checkpoints = %d, want 1", maxConcurrent.Load())
+	}
+	waitForCondition(t, 2*time.Second, "idle lane cleaned up", func() bool { return !svc.hasLane("t-serial") })
+}
+
+func TestScheduleCloseNoWaitGroupRace(t *testing.T) {
+	svc, err := NewService(Options{
+		Backend: stubBackend{},
+		TargetResolver: func(_ context.Context, tenantID, agentID string) (Target, error) {
+			return Target{TenantID: tenantID, AgentID: agentID, ContainerID: "cid-" + tenantID}, nil
 		},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := bus.New()
+	defer b.Close()
+	svc.AttachTenant("race-t", b)
+
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(1)
+		go func(id uint64) {
+			defer wg.Done()
+			svc.schedule("race-t", b, pendingJob{
+				agentID: "a1",
+				ev:      event.ContextCheckpointed{CheckpointID: id, OpType: event.OpUser},
+			})
+		}(uint64(i + 1))
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	wg.Wait()
+}
+
+func TestCheckpointAndRestoreFailureEvents(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu         sync.Mutex
+		resolveErr error
+	)
+	setResolveErr := func(err error) { mu.Lock(); resolveErr = err; mu.Unlock() }
 
 	svc, err := NewService(Options{
-		Dumper:     dumper,
-		Uploader:   store,
-		Downloader: store,
-		Restorer:   restorer,
-		Resolver: func(_ context.Context, tenantID, _ string) (string, error) {
-			return "new-cid-" + tenantID, nil
+		Backend: stubBackend{
+			checkpointFn: func(_ context.Context, _ Target, _ UploadMeta) (Stored, error) {
+				return Stored{}, errors.New("seaweedfs unavailable")
+			},
+			restoreFn: func(_ context.Context, _ Target) (Restored, bool, error) {
+				return Restored{ImageMeta: ImageMeta{CheckpointID: 42}}, false, errors.New("runsc restore failed")
+			},
+			stageFn: func(_ context.Context, _ Target, _ uint64) (StagedRestore, bool, error) {
+				return StagedRestore{ImageMeta: ImageMeta{CheckpointID: 9}}, false, errors.New("stage disk full")
+			},
+		},
+		TargetResolver: func(_ context.Context, tenantID, agentID string) (Target, error) {
+			mu.Lock()
+			err := resolveErr
+			mu.Unlock()
+			if err != nil {
+				return Target{}, err
+			}
+			return Target{TenantID: tenantID, AgentID: agentID, ContainerID: "cid-" + tenantID}, nil
 		},
 	})
 	if err != nil {
@@ -326,77 +391,56 @@ func TestSeaweedRestoreLatestAndExtractSafety(t *testing.T) {
 	}
 	defer svc.Close()
 
-	buses := bus.NewManager()
-	defer buses.Close()
-	svc.AttachManager(buses)
-	tb := buses.Bus("tenant-r")
+	b := bus.New()
+	defer b.Close()
+	svc.AttachTenant("t-fail", b)
 
-	restoredCh := make(chan bus.Event[Restored], 2)
-	bus.Subscribe(tb, string(EventRestored), func(_ context.Context, e bus.Event[Restored]) error {
-		restoredCh <- e
-		return nil
-	})
+	failedCh := subscribeEvents[Failed](t, ctx, b, EventFailed)
+	restoreFailedCh := subscribeEvents[RestoreFailed](t, ctx, b, EventRestoreFailed)
 
-	ctx := context.Background()
-	// Missing checkpoint returns found=false, err=nil.
-	if _, found, err := svc.RestoreLatest(ctx, "tenant-r", "", ""); err != nil || found {
-		t.Fatalf("RestoreLatest(missing) = (found=%v, err=%v), want (false, nil)", found, err)
-	}
-
-	// Upload a checkpoint directory, then restore by tenantID only (agentID="").
-	srcDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(srcDir, "checkpoint.img"), []byte("live-kernel-image"), 0o600); err != nil {
-		t.Fatalf("write checkpoint.img: %v", err)
-	}
-	if _, err := store.UploadDir(ctx, UploadMeta{
-		TenantID:     "tenant-r",
-		AgentID:      "agt-99",
-		ContainerID:  "old-cid-tenant-r",
-		CheckpointID: 7,
-		OpType:       "user",
-	}, srcDir); err != nil {
-		t.Fatalf("UploadDir: %v", err)
-	}
-
-	res, found, err := svc.RestoreLatest(ctx, "tenant-r", "", "")
-	if err != nil || !found {
-		t.Fatalf("RestoreLatest = (found=%v, err=%v), want (true, nil)", found, err)
-	}
-	if res.CheckpointID != 7 || res.ContainerID != "new-cid-tenant-r" {
-		t.Errorf("Restored = %+v", res)
-	}
-
-	restoreMu.Lock()
-	gotArgs := restoreArgs
-	gotImg := restoredImg
-	restoreMu.Unlock()
-	if gotImg != "live-kernel-image" {
-		t.Errorf("restored checkpoint.img = %q, want live-kernel-image", gotImg)
-	}
-	for _, want := range []string{"--root=/run/containerd/runsc/k8s.io", "restore", "--detach", "--bundle=/var/run/bundle", "new-cid-tenant-r"} {
-		if !slices.Contains(gotArgs, want) {
-			t.Errorf("restore args %v missing %q", gotArgs, want)
+	for _, tc := range []struct {
+		name, agent, corr, wantCID, wantErr string
+		id                                  uint64
+		op                                  event.OpType
+		resolveErr                          error
+	}{
+		{"resolver", "agt-1", "corr-ckpt-resolve", "", "pod not scheduled", 11, event.OpUser, errors.New("pod not scheduled")},
+		{"backend", "agt-2", "corr-ckpt-backend", "cid-t-fail", "seaweedfs unavailable", 12, event.OpModel, nil},
+	} {
+		setResolveErr(tc.resolveErr)
+		if _, err := bus.Publish(ctx, b, event.EventContextCheckpointed, tc.agent, event.ContextCheckpointed{
+			CheckpointID: tc.id, OpType: tc.op, Head: true, CorrelationID: tc.corr,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ev := awaitEvent(t, failedCh, "EventFailed ("+tc.name+")")
+		if ev.AgentID != tc.agent || ev.CorrelationID != tc.corr || ev.Payload.CheckpointID != tc.id ||
+			ev.Payload.OpType != tc.op || ev.Payload.ContainerID != tc.wantCID || !strings.Contains(ev.Payload.Error, tc.wantErr) {
+			t.Errorf("EventFailed (%s) = %+v", tc.name, ev)
 		}
 	}
 
-	select {
-	case ev := <-restoredCh:
-		if ev.AgentID != "agt-99" || ev.Payload.CheckpointID != 7 {
-			t.Errorf("EventRestored = %+v", ev)
+	for _, tc := range []struct {
+		name, agent, corr, cid, wantErr string
+		wantID                          uint64
+		resolveErr                      error
+		call                            func(context.Context, Target) (bool, error)
+	}{
+		{"restore-resolver", "agt-3", "corr-restore-resolve", "", "sandbox missing", 0, errors.New("sandbox missing"),
+			func(c context.Context, tgt Target) (bool, error) { _, f, e := svc.RestoreTarget(c, tgt); return f, e }},
+		{"restore-backend", "agt-4", "corr-restore-backend", "cid-explicit", "runsc restore failed", 42, nil,
+			func(c context.Context, tgt Target) (bool, error) { _, f, e := svc.RestoreTarget(c, tgt); return f, e }},
+		{"stage-backend", "agt-5", "corr-stage-backend", "cid-stage", "stage disk full", 9, nil,
+			func(c context.Context, tgt Target) (bool, error) { _, f, e := svc.StageTarget(c, tgt, 2); return f, e }},
+	} {
+		setResolveErr(tc.resolveErr)
+		if found, err := tc.call(bus.WithCorrelationID(ctx, tc.corr), Target{TenantID: "t-fail", AgentID: tc.agent, ContainerID: tc.cid}); err == nil || found {
+			t.Fatalf("%s = (found=%v, err=%v), want (false, err)", tc.name, found, err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for EventRestored")
-	}
-
-	// Path traversal in tar archive must be rejected.
-	var evilBuf bytes.Buffer
-	gz := gzip.NewWriter(&evilBuf)
-	tw := tar.NewWriter(gz)
-	_ = tw.WriteHeader(&tar.Header{Name: "../escape.txt", Mode: 0o600, Size: 3})
-	_, _ = tw.Write([]byte("bad"))
-	_ = tw.Close()
-	_ = gz.Close()
-	if err := ExtractTarGZ(ctx, &evilBuf, t.TempDir()); err == nil {
-		t.Fatal("ExtractTarGZ accepted path traversal ../escape.txt")
+		ev := awaitEvent(t, restoreFailedCh, "EventRestoreFailed ("+tc.name+")")
+		if ev.AgentID != tc.agent || ev.CorrelationID != tc.corr || ev.Payload.CheckpointID != tc.wantID ||
+			ev.Payload.ContainerID != tc.cid || !strings.Contains(ev.Payload.Error, tc.wantErr) {
+			t.Errorf("EventRestoreFailed (%s) = %+v", tc.name, ev)
+		}
 	}
 }

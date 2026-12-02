@@ -20,30 +20,18 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	_ "anyagent/pkg/ai/adapter/openai"
+	"anyagent/pkg/ai/aitest"
 	"anyagent/pkg/bus"
 	"anyagent/pkg/checkpoint"
+	"anyagent/pkg/checkpoint/nodeagent"
+	_ "anyagent/pkg/resource/builtin"
 	_ "anyagent/pkg/tools/meta"
 	"anyagent/pkg/web"
 	"anyagent/pkg/worker"
 )
 
 func TestMultiNodeAgentRecoveryWithWorkspaceAndRootfsE2E(t *testing.T) {
-	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		msg, _ := json.Marshal([]map[string]any{{
-			"type": "message", "id": "m1", "role": "assistant", "status": "completed",
-			"content": []map[string]any{{"type": "output_text", "text": "node2-live-answer", "annotations": []any{}}},
-		}})
-		resp, _ := json.Marshal(map[string]any{
-			"type": "response.completed",
-			"response": map[string]any{
-				"id": "r1", "object": "response", "created_at": 1,
-				"status": "completed", "model": "gpt-test", "output": json.RawMessage(msg),
-			},
-		})
-		_, _ = w.Write([]byte("data: " + string(resp) + "\n\n"))
-	}))
-	defer provider.Close()
+	provider := aitest.NewStaticServer(t, "node2-live-answer")
 
 	var (
 		weedMu   sync.Mutex
@@ -92,7 +80,7 @@ func TestMultiNodeAgentRecoveryWithWorkspaceAndRootfsE2E(t *testing.T) {
 			bundleRoot: t.TempDir(),
 			stageRoot:  t.TempDir(),
 		}
-		store, err := checkpoint.NewSeaweedUploader(checkpoint.SeaweedConfig{
+		store, err := checkpoint.NewSeaweedStore(checkpoint.SeaweedConfig{
 			FilerURL: weed.URL,
 			Prefix:   "/checkpoints",
 			WorkDir:  t.TempDir(),
@@ -121,14 +109,16 @@ func TestMultiNodeAgentRecoveryWithWorkspaceAndRootfsE2E(t *testing.T) {
 				return []byte("ok"), nil
 			},
 		}
-		ag, err := checkpoint.NewNodeAgent(checkpoint.NodeAgentConfig{
-			Dumper:         checkpoint.NewRunscDumper(runscCfg),
-			Restorer:       checkpoint.NewRunscRestorer(runscCfg),
-			Uploader:       store,
-			Downloader:     store,
-			KubeletPodsDir: n.podsDir,
-			BundleRoot:     n.bundleRoot,
-			StageRoot:      n.stageRoot,
+		ag, err := nodeagent.NewServer(nodeagent.Config{
+			LocalBackendConfig: checkpoint.LocalBackendConfig{
+				Dumper:         checkpoint.NewRunscDumper(runscCfg),
+				Restorer:       checkpoint.NewRunscRestorer(runscCfg),
+				Store:          store,
+				KubeletPodsDir: n.podsDir,
+				BundleRoot:     n.bundleRoot,
+				StageRoot:      n.stageRoot,
+			},
+			AuthToken: "test-node-token",
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -143,7 +133,7 @@ func TestMultiNodeAgentRecoveryWithWorkspaceAndRootfsE2E(t *testing.T) {
 	nodes := map[string]*simNode{"node-1": node1, "node-2": node2}
 
 	type clusterEntry struct {
-		sbx       Sandbox
+		sbx       sandboxCR
 		podName   string
 		podUID    string
 		nodeName  string
@@ -173,12 +163,12 @@ func TestMultiNodeAgentRecoveryWithWorkspaceAndRootfsE2E(t *testing.T) {
 		const sbxPrefix = "/apis/agents.x-k8s.io/v1beta1/namespaces/anyagent/sandboxes"
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == sbxPrefix:
-			var sbx Sandbox
+			var sbx sandboxCR
 			if err := json.NewDecoder(r.Body).Decode(&sbx); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			tenantID := sbx.Metadata.Labels[LabelTenant]
+			tenantID := sbx.Metadata.Labels[labelTenant]
 			ln, err := bus.Listen("127.0.0.1:0")
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -243,10 +233,10 @@ func TestMultiNodeAgentRecoveryWithWorkspaceAndRootfsE2E(t *testing.T) {
 				condStatus = "False"
 				condReason = "NodeLost"
 			}
-			cur.Status = SandboxStatus{
+			cur.Status = sandboxStatus{
 				PodIPs:     []string{entry.addr},
 				NodeName:   entry.nodeName,
-				Conditions: []Condition{{Type: "Ready", Status: condStatus, Reason: condReason}},
+				Conditions: []condition{{Type: "Ready", Status: condStatus, Reason: condReason}},
 			}
 			clusterMu.Unlock()
 			_ = json.NewEncoder(w).Encode(cur)
@@ -264,7 +254,7 @@ func TestMultiNodeAgentRecoveryWithWorkspaceAndRootfsE2E(t *testing.T) {
 
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/anyagent/pods":
 			sel := r.URL.Query().Get("labelSelector")
-			if sel == NodeAgentLabelSelector {
+			if sel == nodeAgentLabelSelector {
 				fieldSel := r.URL.Query().Get("fieldSelector")
 				_, nodeName, _ := strings.Cut(fieldSel, "spec.nodeName=")
 				n, ok := nodes[nodeName]
@@ -282,10 +272,14 @@ func TestMultiNodeAgentRecoveryWithWorkspaceAndRootfsE2E(t *testing.T) {
 				})
 				return
 			}
-			_, tenantID, _ := strings.Cut(sel, LabelTenant+"=")
+			_, tenantID, _ := strings.Cut(sel, labelTenant+"=")
 			name := SandboxName(tenantID)
 			clusterMu.Lock()
-			entry, ok := sandboxes[name]
+			entryPtr, ok := sandboxes[name]
+			var entry clusterEntry
+			if ok {
+				entry = *entryPtr
+			}
 			clusterMu.Unlock()
 			if !ok {
 				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
@@ -334,16 +328,17 @@ func TestMultiNodeAgentRecoveryWithWorkspaceAndRootfsE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nodeClient, err := checkpoint.NewNodeClient(checkpoint.NodeClientConfig{
+	nodeClient, err := nodeagent.NewClient(nodeagent.ClientConfig{
 		EndpointResolver: func(ctx context.Context, nodeName string) (string, error) {
 			return k8sClient.ResolveNodeAgentEndpoint(ctx, nodeName, 9091)
 		},
+		AuthToken: "test-node-token",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ckptSvc, err := checkpoint.NewService(checkpoint.Options{
-		NodeExecutor: nodeClient,
+		Backend: nodeClient,
 		TargetResolver: func(ctx context.Context, tenantID, agentID string) (checkpoint.Target, error) {
 			snap, err := k8sClient.InspectSandbox(ctx, tenantID)
 			if err != nil {
@@ -369,15 +364,17 @@ func TestMultiNodeAgentRecoveryWithWorkspaceAndRootfsE2E(t *testing.T) {
 		ReadyTimeout:   5 * time.Second,
 		PollInterval:   10 * time.Millisecond,
 		HealthInterval: 20 * time.Millisecond,
-		Restore: func(ctx context.Context, target RestoreTarget) error {
-			_, _, err := ckptSvc.RestoreTarget(ctx, checkpoint.Target{
-				TenantID:    target.TenantID,
-				NodeName:    target.NodeName,
-				PodName:     target.PodName,
-				PodUID:      target.PodUID,
-				ContainerID: target.ContainerID,
-			})
-			return err
+		Restorer: funcRestorer{
+			restore: func(ctx context.Context, target RestoreTarget) error {
+				_, _, err := ckptSvc.RestoreTarget(ctx, checkpoint.Target{
+					TenantID:    target.TenantID,
+					NodeName:    target.NodeName,
+					PodName:     target.PodName,
+					PodUID:      target.PodUID,
+					ContainerID: target.ContainerID,
+				})
+				return err
+			},
 		},
 	})
 	if err != nil {
@@ -390,19 +387,23 @@ func TestMultiNodeAgentRecoveryWithWorkspaceAndRootfsE2E(t *testing.T) {
 	storedCh := make(chan checkpoint.Stored, 8)
 	restoreCh := make(chan checkpoint.Restored, 4)
 	buses.OnTenant(func(_ string, b *bus.Bus) {
-		bus.Subscribe(b, string(checkpoint.EventStored), func(_ context.Context, e bus.Event[checkpoint.Stored]) error {
+		if _, err := bus.Subscribe(context.Background(), b, string(checkpoint.EventStored), func(_ context.Context, e bus.Event[checkpoint.Stored]) error {
 			storedCh <- e.Payload
 			return nil
-		})
-		bus.Subscribe(b, string(checkpoint.EventRestored), func(_ context.Context, e bus.Event[checkpoint.Restored]) error {
+		}); err != nil {
+			t.Errorf("bus.Subscribe EventStored: %v", err)
+		}
+		if _, err := bus.Subscribe(context.Background(), b, string(checkpoint.EventRestored), func(_ context.Context, e bus.Event[checkpoint.Restored]) error {
 			restoreCh <- e.Payload
 			return nil
-		})
+		}); err != nil {
+			t.Errorf("bus.Subscribe EventRestored: %v", err)
+		}
 	})
 	sbxMgr.AttachManager(buses)
 	ckptSvc.AttachManager(buses)
 
-	httpSrv := httptest.NewServer(web.New(buses).Routes())
+	httpSrv := httptest.NewServer(web.New(buses, web.WithInsecureNoAuth()).Routes())
 	defer httpSrv.Close()
 	client := &http.Client{Timeout: 10 * time.Second}
 
@@ -494,17 +495,19 @@ func TestShimPreStartRestoreRecoveryE2E(t *testing.T) {
 	}))
 	defer weed.Close()
 
-	store, err := checkpoint.NewSeaweedUploader(checkpoint.SeaweedConfig{FilerURL: weed.URL, Prefix: "/checkpoints", WorkDir: t.TempDir()})
+	store, err := checkpoint.NewSeaweedStore(checkpoint.SeaweedConfig{FilerURL: weed.URL, Prefix: "/checkpoints", WorkDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	node2Stage := t.TempDir()
-	node2Agent, err := checkpoint.NewNodeAgent(checkpoint.NodeAgentConfig{
-		Dumper:     checkpoint.NewRunscDumper(checkpoint.RunscConfig{WorkDir: t.TempDir()}),
-		Restorer:   checkpoint.NewRunscRestorer(checkpoint.RunscConfig{}),
-		Uploader:   store,
-		Downloader: store,
-		StageRoot:  node2Stage,
+	node2Agent, err := nodeagent.NewServer(nodeagent.Config{
+		LocalBackendConfig: checkpoint.LocalBackendConfig{
+			Dumper:    checkpoint.NewRunscDumper(checkpoint.RunscConfig{WorkDir: t.TempDir()}),
+			Restorer:  checkpoint.NewRunscRestorer(checkpoint.RunscConfig{}),
+			Store:     store,
+			StageRoot: node2Stage,
+		},
+		AuthToken: "test-node-token",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -532,8 +535,8 @@ func TestShimPreStartRestoreRecoveryE2E(t *testing.T) {
 
 	var (
 		mu             sync.Mutex
-		sandboxes      = map[string]Sandbox{}
-		postedSpecs    []Sandbox
+		sandboxes      = map[string]sandboxCR{}
+		postedSpecs    []sandboxCR
 		nodesDown      = map[string]bool{}
 		generation     int
 		workerServers  []*http.Server
@@ -556,9 +559,9 @@ func TestShimPreStartRestoreRecoveryE2E(t *testing.T) {
 		const sbxPrefix = "/apis/agents.x-k8s.io/v1beta1/namespaces/anyagent/sandboxes"
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == sbxPrefix:
-			var sbx Sandbox
+			var sbx sandboxCR
 			_ = json.NewDecoder(r.Body).Decode(&sbx)
-			tenantID := sbx.Metadata.Labels[LabelTenant]
+			tenantID := sbx.Metadata.Labels[labelTenant]
 			ln, _ := bus.Listen("127.0.0.1:0")
 			wSrv, wMgr := worker.NewHTTPServer(ln.Addr().String(), tenantID)
 			go func() { _ = wSrv.Serve(ln) }()
@@ -569,10 +572,10 @@ func TestShimPreStartRestoreRecoveryE2E(t *testing.T) {
 			if nodeName == "" {
 				nodeName = "node-1"
 			}
-			sbx.Status = SandboxStatus{
+			sbx.Status = sandboxStatus{
 				PodIPs:     []string{ln.Addr().String()},
 				NodeName:   nodeName,
-				Conditions: []Condition{{Type: "Ready", Status: "True"}},
+				Conditions: []condition{{Type: "Ready", Status: "True"}},
 			}
 			sandboxes[sbx.Metadata.Name] = sbx
 			postedSpecs = append(postedSpecs, sbx)
@@ -594,7 +597,7 @@ func TestShimPreStartRestoreRecoveryE2E(t *testing.T) {
 				return
 			}
 			if down {
-				sbx.Status.Conditions = []Condition{{Type: "Ready", Status: "False", Reason: "NodeLost"}}
+				sbx.Status.Conditions = []condition{{Type: "Ready", Status: "False", Reason: "NodeLost"}}
 			}
 			_ = json.NewEncoder(w).Encode(sbx)
 
@@ -628,7 +631,7 @@ func TestShimPreStartRestoreRecoveryE2E(t *testing.T) {
 
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/anyagent/pods":
 			sel := r.URL.Query().Get("labelSelector")
-			if sel == NodeAgentLabelSelector {
+			if sel == nodeAgentLabelSelector {
 				u, _ := url.Parse(node2Srv.URL)
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"items": []map[string]any{{
@@ -639,7 +642,7 @@ func TestShimPreStartRestoreRecoveryE2E(t *testing.T) {
 				})
 				return
 			}
-			_, tenantID, _ := strings.Cut(sel, LabelTenant+"=")
+			_, tenantID, _ := strings.Cut(sel, labelTenant+"=")
 			name := SandboxName(tenantID)
 			mu.Lock()
 			sbx, ok := sandboxes[name]
@@ -672,17 +675,20 @@ func TestShimPreStartRestoreRecoveryE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nodeClient, err := checkpoint.NewNodeClient(checkpoint.NodeClientConfig{
+	nodeClient, err := nodeagent.NewClient(nodeagent.ClientConfig{
 		EndpointResolver: func(ctx context.Context, nodeName string) (string, error) {
 			return k8sClient.ResolveNodeAgentEndpoint(ctx, nodeName, 9091)
 		},
+		AuthToken: "test-node-token",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ckptSvc, err := checkpoint.NewService(checkpoint.Options{
-		NodeExecutor: nodeClient,
-		Resolver:     func(_ context.Context, _, _ string) (string, error) { return "cid-node-1", nil },
+		Backend: nodeClient,
+		TargetResolver: func(_ context.Context, tenantID, agentID string) (checkpoint.Target, error) {
+			return checkpoint.Target{TenantID: tenantID, AgentID: agentID, ContainerID: "cid-node-1"}, nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -695,34 +701,32 @@ func TestShimPreStartRestoreRecoveryE2E(t *testing.T) {
 		ReadyTimeout:   5 * time.Second,
 		PollInterval:   10 * time.Millisecond,
 		HealthInterval: 20 * time.Millisecond,
-		PrepareRestore: func(ctx context.Context, tenantID, deadNode string, nextGen uint64) (*RestoreSpec, func(RestoreTarget), error) {
-			targetNode, err := k8sClient.SelectReadyNode(ctx, deadNode)
-			if err != nil {
-				return nil, nil, err
-			}
-			staged, found, err := ckptSvc.StageTarget(ctx, checkpoint.Target{
-				TenantID: tenantID,
-				NodeName: targetNode,
-			}, nextGen)
-			if err != nil || !found {
-				return nil, nil, err
-			}
-			return &RestoreSpec{
-				NodeName:          targetNode,
-				HostImagePath:     staged.MemoryDir,
-				WorkspaceHostPath: staged.WorkspaceDir,
-			}, func(rt RestoreTarget) {
-				ckptSvc.PublishRestored(tenantID, staged.AgentID, checkpoint.Restored{
-					CheckpointID: staged.CheckpointID,
-					AgentID:      staged.AgentID,
-					ContainerID:  rt.ContainerID,
-					HasWorkspace: staged.HasWorkspace,
-				})
-			}, nil
-		},
-		Restore: func(_ context.Context, _ RestoreTarget) error {
-			postStartCalled = true
-			return nil
+		Restorer: funcRestorer{
+			prepare: func(ctx context.Context, tenantID, deadNode string, nextGen uint64) (*RestoreSpec, func(context.Context, RestoreTarget), error) {
+				targetNode, err := k8sClient.SelectReadyNode(ctx, deadNode)
+				if err != nil {
+					return nil, nil, err
+				}
+				staged, found, err := ckptSvc.StageTarget(ctx, checkpoint.Target{
+					TenantID: tenantID,
+					NodeName: targetNode,
+				}, nextGen)
+				if err != nil || !found {
+					return nil, nil, err
+				}
+				finalize := func(finCtx context.Context, rt RestoreTarget) {
+					ckptSvc.PublishRestored(finCtx, rt.TenantID, staged.AgentID, staged.ToRestored(rt.ContainerID))
+				}
+				return &RestoreSpec{
+					NodeName:          targetNode,
+					HostImagePath:     staged.MemoryDir,
+					WorkspaceHostPath: staged.WorkspaceDir,
+				}, finalize, nil
+			},
+			restore: func(_ context.Context, _ RestoreTarget) error {
+				postStartCalled = true
+				return nil
+			},
 		},
 	})
 	if err != nil {
@@ -734,10 +738,12 @@ func TestShimPreStartRestoreRecoveryE2E(t *testing.T) {
 	defer buses.Close()
 	restoredCh := make(chan checkpoint.Restored, 2)
 	buses.OnTenant(func(_ string, b *bus.Bus) {
-		bus.Subscribe(b, string(checkpoint.EventRestored), func(_ context.Context, e bus.Event[checkpoint.Restored]) error {
+		if _, err := bus.Subscribe(context.Background(), b, string(checkpoint.EventRestored), func(_ context.Context, e bus.Event[checkpoint.Restored]) error {
 			restoredCh <- e.Payload
 			return nil
-		})
+		}); err != nil {
+			t.Errorf("bus.Subscribe EventRestored: %v", err)
+		}
 	})
 	sbxMgr.AttachManager(buses)
 	ckptSvc.AttachManager(buses)
@@ -781,7 +787,7 @@ func TestShimPreStartRestoreRecoveryE2E(t *testing.T) {
 	if restoredSpec.Spec.PodTemplate.Spec.NodeName != "node-2" {
 		t.Fatalf("restored NodeName = %q, want node-2", restoredSpec.Spec.PodTemplate.Spec.NodeName)
 	}
-	imgPath := restoredSpec.Spec.PodTemplate.ObjectMeta.Annotations[AnnotationRestoreHostImagePath]
+	imgPath := restoredSpec.Spec.PodTemplate.ObjectMeta.Annotations[annotationRestoreHostImagePath]
 	if imgPath == "" || !strings.HasPrefix(imgPath, node2Stage) {
 		t.Fatalf("restore annotation = %q, want prefix %q", imgPath, node2Stage)
 	}
@@ -832,8 +838,8 @@ func TestDeployK8sManifestsValid(t *testing.T) {
 			tpl, _ := spec["template"].(map[string]any)
 			ps, _ := tpl["spec"].(map[string]any)
 			ns, _ := ps["nodeSelector"].(map[string]any)
-			if ns[LabelGVisorNode] != "true" {
-				t.Errorf("node-agent nodeSelector = %v, want %s=true", ns, LabelGVisorNode)
+			if ns[labelGVisorNode] != "true" {
+				t.Errorf("node-agent nodeSelector = %v, want %s=true", ns, labelGVisorNode)
 			}
 		case kind == "Deployment" && name == "anyagent-controlplane":
 			hasControlPlaneDP = true

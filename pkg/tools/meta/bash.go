@@ -7,7 +7,6 @@ import (
 
 	"anyagent/pkg/ai"
 	"anyagent/pkg/resource"
-	"anyagent/pkg/resource/builtin"
 	"anyagent/pkg/tools"
 )
 
@@ -66,7 +65,7 @@ func (bashTool) Execute(ctx context.Context, args string) (string, error) {
 	if target == "" {
 		target = "."
 	}
-	link, err := resource.Normalize(target, builtin.TypeFile)
+	link, err := resource.Normalize(target, resource.TypeFile)
 	if err != nil {
 		return "", fmt.Errorf("bash %s: %w", target, err)
 	}

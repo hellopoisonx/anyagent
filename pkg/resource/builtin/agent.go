@@ -2,76 +2,87 @@ package builtin
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io/fs"
 	"strings"
 	"sync"
 	"time"
 
-	"anyagent/pkg/ai"
 	"anyagent/pkg/bus"
 	"anyagent/pkg/resource"
 )
 
 const (
-	TypeAgent                  = "agent"
-	EventAgentMessage bus.Type = "agent.message"
-	maxMailboxEntries          = 256
+	maxMailboxEntries  = 256
+	mailboxSyncTimeout = 2 * time.Second
 )
 
-type AgentMessage struct {
-	From    string    `json:"from,omitempty"`
-	To      string    `json:"to"`
-	Topic   string    `json:"topic,omitempty"`
-	Content string    `json:"content"`
-	SentAt  time.Time `json:"sentAt,omitempty"`
-}
-
-func (m AgentMessage) Message() ai.Message {
-	head := "agent message"
-	if m.From != "" {
-		head += " from " + m.From
-	}
-	if m.Topic != "" {
-		head += " (" + m.Topic + ")"
-	}
-	return ai.Message{
-		Role:    ai.RoleNotification,
-		Content: head + "\n" + m.Content,
-	}
-}
-
 type MailboxEntry struct {
-	Seq     uint64       `json:"seq"`
-	Message AgentMessage `json:"message"`
+	Seq     uint64                `json:"seq"`
+	Message resource.AgentMessage `json:"message"`
+}
+
+type busMailbox struct {
+	b         *bus.Bus
+	ready     chan struct{}
+	attachErr error
+	closeOnce sync.Once
+
+	mu          sync.Mutex
+	byAgent     map[string][]MailboxEntry
+	maxSeq      map[string]uint64
+	notify      chan struct{}
+	unsub       func()
+	removeClose func()
+	closed      bool
 }
 
 var (
-	mailboxMu sync.RWMutex
-	mailboxes = map[*bus.Bus]map[string][]MailboxEntry{}
+	mailboxMu sync.Mutex
+	mailboxes = map[*bus.Bus]*busMailbox{}
 )
+
+// AttachMailbox subscribes an in-memory mailbox tracker to EventAgentMessage
+// on b and returns an idempotent detach function. Reuses any existing tracker
+// attached to b; closing b also detaches and releases the tracker.
+func AttachMailbox(b *bus.Bus) (func(), error) {
+	if b == nil {
+		return nil, fmt.Errorf("%w: nil bus", resource.ErrUnavailable)
+	}
+	mb, err := ensureMailboxOnBus(context.Background(), b)
+	if err != nil {
+		return nil, err
+	}
+	return mb.detach, nil
+}
 
 type agentResolver struct{}
 
-func (agentResolver) Type() string { return TypeAgent }
+func (agentResolver) Type() string { return resource.TypeAgent }
 
-func (agentResolver) Resolve(ctx context.Context, link resource.Link) (resource.Result, error) {
-	b, ok := bus.FromContext(ctx)
+func requireAgentBus(ctx context.Context) (*bus.Bus, error) {
+	b, ok := resource.BusFrom(ctx)
 	if !ok {
-		return resource.Result{}, fmt.Errorf("%w: agent link requires bus in context", resource.ErrUnavailable)
+		return nil, fmt.Errorf("%w: agent link requires bus in context", resource.ErrUnavailable)
 	}
+	return b, nil
+}
+
+func (agentResolver) resolveMailbox(ctx context.Context, link resource.Link) ([]MailboxEntry, resource.Result, error) {
 	targetID, topic, err := parseAgentPath(link)
 	if err != nil {
-		return resource.Result{}, err
+		return nil, resource.Result{}, err
 	}
-	limit, _, err := parseNonNegInt(link.Query.Get("limit"))
+	limit, _, err := link.QueryInt("limit")
 	if err != nil {
-		return resource.Result{}, fmt.Errorf("%w: limit: %v", resource.ErrInvalidLink, err)
+		return nil, resource.Result{}, err
+	}
+	mb, err := ensureMailbox(ctx)
+	if err != nil {
+		return nil, resource.Result{}, err
 	}
 
-	entries := loadMailbox(b, targetID, topic, limit)
-	var lines []string
+	entries := mb.load(targetID, topic, limit)
+	lines := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		m := entry.Message
 		from := m.From
@@ -88,7 +99,7 @@ func (agentResolver) Resolve(ctx context.Context, link resource.Link) (resource.
 	if len(lines) > 0 {
 		content = strings.Join(lines, "\n")
 	}
-	return resource.Result{
+	return entries, resource.Result{
 		Link:    link,
 		Content: content,
 		Meta: map[string]any{
@@ -100,28 +111,36 @@ func (agentResolver) Resolve(ctx context.Context, link resource.Link) (resource.
 	}, nil
 }
 
+func (r agentResolver) Resolve(ctx context.Context, link resource.Link) (resource.Result, error) {
+	_, res, err := r.resolveMailbox(ctx, link)
+	return res, err
+}
+
 func (agentResolver) Write(ctx context.Context, link resource.Link, content string) (resource.Result, error) {
-	b, ok := bus.FromContext(ctx)
-	if !ok {
-		return resource.Result{}, fmt.Errorf("%w: agent link requires bus in context", resource.ErrUnavailable)
+	b, err := requireAgentBus(ctx)
+	if err != nil {
+		return resource.Result{}, err
 	}
 	targetID, topic, err := parseAgentPath(link)
 	if err != nil {
 		return resource.Result{}, err
 	}
-	msg := AgentMessage{
+	mb, err := ensureMailboxOnBus(ctx, b)
+	if err != nil {
+		return resource.Result{}, err
+	}
+	msg := resource.AgentMessage{
 		From:    resource.AgentIDFrom(ctx),
 		To:      targetID,
 		Topic:   topic,
 		Content: content,
 		SentAt:  time.Now().UTC(),
 	}
-	seq, err := bus.Publish(b, ctx, EventAgentMessage, targetID, msg)
+	seq, err := bus.Publish(ctx, b, resource.EventAgentMessage, targetID, msg)
 	if err != nil {
 		return resource.Result{}, err
 	}
-	appendMailbox(b, targetID, MailboxEntry{Seq: seq, Message: msg})
-
+	mb.waitSeq(ctx, targetID, seq)
 	return resource.Result{
 		Link:    link,
 		Content: fmt.Sprintf("delivered message seq=%d to agent %s", seq, targetID),
@@ -139,19 +158,14 @@ func (r agentResolver) Grep(ctx context.Context, link resource.Link, req resourc
 	if err != nil {
 		return resource.Result{}, err
 	}
-	res, err := r.Resolve(ctx, link)
+	entries, res, err := r.resolveMailbox(ctx, link)
 	if err != nil {
 		return resource.Result{}, err
 	}
-	if count, _ := res.Meta["count"].(int); count == 0 {
+	if len(entries) == 0 {
 		return formatGrepResult(link, nil, false, res.Meta), nil
 	}
-	var matches []string
-	capped := false
-	if err := scanGrepLines(link.String(), []byte(res.Content), re, &matches, &capped); err != nil && !errors.Is(err, fs.SkipAll) {
-		return resource.Result{}, fmt.Errorf("agent %s: %w", link.Path, err)
-	}
-	return formatGrepResult(link, matches, capped, res.Meta), nil
+	return grepContent(link, res.Content, re, res.Meta)
 }
 
 func parseAgentPath(link resource.Link) (targetID, topic string, err error) {
@@ -169,34 +183,161 @@ func parseAgentPath(link resource.Link) (targetID, topic string, err error) {
 	return targetID, topic, nil
 }
 
-func appendMailbox(b *bus.Bus, agentID string, entry MailboxEntry) {
+func ensureMailbox(ctx context.Context) (*busMailbox, error) {
+	b, err := requireAgentBus(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return ensureMailboxOnBus(ctx, b)
+}
+
+func ensureMailboxOnBus(ctx context.Context, b *bus.Bus) (*busMailbox, error) {
 	mailboxMu.Lock()
-	byAgent := mailboxes[b]
-	created := false
-	if byAgent == nil {
-		byAgent = map[string][]MailboxEntry{}
-		mailboxes[b] = byAgent
-		created = true
+	if mb := mailboxes[b]; mb != nil {
+		mailboxMu.Unlock()
+		<-mb.ready
+		if mb.attachErr != nil {
+			return nil, mb.attachErr
+		}
+		return mb, nil
 	}
-	list := append(byAgent[agentID], entry)
-	if len(list) > maxMailboxEntries {
-		list = list[len(list)-maxMailboxEntries:]
+	mb := &busMailbox{
+		b:       b,
+		ready:   make(chan struct{}),
+		byAgent: map[string][]MailboxEntry{},
+		maxSeq:  map[string]uint64{},
+		notify:  make(chan struct{}),
 	}
-	byAgent[agentID] = list
+	mailboxes[b] = mb
 	mailboxMu.Unlock()
-	if created {
-		b.OnClose(func() {
-			mailboxMu.Lock()
+
+	unsub, err := bus.Subscribe(ctx, b, string(resource.EventAgentMessage), func(_ context.Context, e bus.Event[resource.AgentMessage]) error {
+		targetID := e.AgentID
+		if targetID == "" {
+			targetID = e.Payload.To
+		}
+		if targetID == "" {
+			return nil
+		}
+		mb.record(targetID, MailboxEntry{Seq: e.Seq, Message: e.Payload})
+		return nil
+	})
+	if err != nil {
+		mailboxMu.Lock()
+		if mailboxes[b] == mb {
 			delete(mailboxes, b)
-			mailboxMu.Unlock()
-		})
+		}
+		mailboxMu.Unlock()
+		mb.attachErr = err
+		close(mb.ready)
+		return nil, err
+	}
+	mb.mu.Lock()
+	mb.unsub = unsub
+	alreadyClosed := mb.closed
+	mb.mu.Unlock()
+	if alreadyClosed {
+		unsub()
+	} else {
+		removeClose := b.OnClose(mb.detach)
+		mb.mu.Lock()
+		if mb.closed {
+			mb.mu.Unlock()
+			removeClose()
+		} else {
+			mb.removeClose = removeClose
+			mb.mu.Unlock()
+		}
+	}
+	close(mb.ready)
+	return mb, nil
+}
+
+func (m *busMailbox) detach() {
+	m.closeOnce.Do(func() {
+		mailboxMu.Lock()
+		if mailboxes[m.b] == m {
+			delete(mailboxes, m.b)
+		}
+		mailboxMu.Unlock()
+
+		m.mu.Lock()
+		m.closed = true
+		unsub := m.unsub
+		removeClose := m.removeClose
+		m.removeClose = nil
+		close(m.notify)
+		m.mu.Unlock()
+		if removeClose != nil {
+			removeClose()
+		}
+		if unsub != nil {
+			unsub()
+		}
+	})
+}
+
+func (m *busMailbox) record(agentID string, entry MailboxEntry) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	list := append(m.byAgent[agentID], entry)
+	if len(list) > maxMailboxEntries {
+		copy(list, list[len(list)-maxMailboxEntries:])
+		list = list[:maxMailboxEntries]
+	}
+	m.byAgent[agentID] = list
+	if entry.Seq > m.maxSeq[agentID] {
+		m.maxSeq[agentID] = entry.Seq
+	}
+	close(m.notify)
+	m.notify = make(chan struct{})
+	m.mu.Unlock()
+}
+
+func (m *busMailbox) waitSeq(ctx context.Context, agentID string, seq uint64) {
+	if seq == 0 {
+		return
+	}
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
+	var timer *time.Timer
+	var timeout <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		m.mu.Lock()
+		if m.closed || m.maxSeq[agentID] >= seq {
+			m.mu.Unlock()
+			return
+		}
+		ch := m.notify
+		m.mu.Unlock()
+		if timer == nil {
+			timer = time.NewTimer(mailboxSyncTimeout)
+			timeout = timer.C
+		}
+		select {
+		case <-ch:
+		case <-done:
+			return
+		case <-timeout:
+			return
+		}
 	}
 }
 
-func loadMailbox(b *bus.Bus, agentID, topic string, limit int) []MailboxEntry {
-	mailboxMu.RLock()
-	defer mailboxMu.RUnlock()
-	src := mailboxes[b][agentID]
+func (m *busMailbox) load(agentID, topic string, limit int) []MailboxEntry {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src := m.byAgent[agentID]
 	if len(src) == 0 {
 		return nil
 	}

@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -40,17 +41,24 @@ type Changed struct {
 
 // ErrNotLoaded is returned by Tenant.Unmarshal before the first successful
 // load.
-var ErrNotLoaded = errNotLoaded{}
+var ErrNotLoaded = errors.New("config: tenant not loaded yet")
 
-type errNotLoaded struct{}
-
-func (errNotLoaded) Error() string { return "config: tenant not loaded yet" }
+// ErrClosed is returned when a config Manager or Tenant watcher closes before
+// an operation completes.
+var ErrClosed = errors.New("config: closed")
 
 // watch polls immediately, then on every Interval until the tenant is
 // stopped, the manager drops the tenant, or the tenant bus is closed.
 func (t *Tenant) watch() {
 	defer close(t.done)
-	t.poll()
+	unhook := t.bus.OnClose(t.cancel)
+	defer unhook()
+	if t.ctx.Err() != nil {
+		return
+	}
+	if t.poll() {
+		return
+	}
 	ticker := time.NewTicker(t.interval)
 	defer ticker.Stop()
 	for {
@@ -111,29 +119,25 @@ func (t *Tenant) poll() (stop bool) {
 
 	if first {
 		payload := Loaded{TenantID: t.id, Keys: sortedKeys(snap)}
-		if _, err := bus.Publish(t.bus, t.ctx, EventLoaded, "", payload); t.publishFailed(err) {
-			return true
-		}
-		return false
+		_, err := bus.Publish(t.ctx, t.bus, EventLoaded, "", payload)
+		return t.stopOnPublishErr(err)
 	}
 	payload := diff(t.id, old, snap)
 	if payload == nil {
 		return false // no top-level key changed
 	}
-	if _, err := bus.Publish(t.bus, t.ctx, EventChanged, "", *payload); t.publishFailed(err) {
-		return true
-	}
-	return false
+	_, err = bus.Publish(t.ctx, t.bus, EventChanged, "", *payload)
+	return t.stopOnPublishErr(err)
 }
 
-// publishFailed reports whether a publish error must stop the watch loop:
+// stopOnPublishErr reports whether a publish error must stop the watch loop:
 // the tenant bus is closed (ErrClosed) or the watcher context is done.
 // Any other error is logged and the loop continues.
-func (t *Tenant) publishFailed(err error) bool {
+func (t *Tenant) stopOnPublishErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if err == bus.ErrClosed || t.ctx.Err() != nil {
+	if errors.Is(err, bus.ErrClosed) || t.ctx.Err() != nil {
 		return true
 	}
 	t.log.Warn("config: publishing event failed", zapTenant(t), zap.Error(err))

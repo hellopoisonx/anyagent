@@ -119,3 +119,54 @@ func TestScan_UnreadableSkillsDir(t *testing.T) {
 		t.Fatal("Scan must fail when the skills path is unreadable")
 	}
 }
+
+func TestScan_WorkspaceRootIgnoresCWD(t *testing.T) {
+	cwdDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwdDir, "AGENTS.md"), []byte("cwd decoy\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(cwdDir)
+
+	wsDir := t.TempDir()
+	write := func(rel, body string) {
+		t.Helper()
+		path := filepath.Join(wsDir, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("AGENTS.md", "workspace root guidance\n")
+	write(filepath.Join(DefaultDir, "AGENTS.md"), "workspace agents guidance\n")
+	write(filepath.Join(DefaultDir, "skills", "demo", "SKILL.md"), "---\ndescription: Demo skill\n---\nbody\n")
+
+	for _, root := range []string{
+		filepath.Join(wsDir, DefaultDir),
+		filepath.Join(wsDir, DefaultDir) + string(filepath.Separator),
+	} {
+		set, err := Scan(root)
+		if err != nil {
+			t.Fatalf("Scan(%q): %v", root, err)
+		}
+		if set.RootAgentsMD != "workspace root guidance" {
+			t.Errorf("Scan(%q) RootAgentsMD = %q, want %q", root, set.RootAgentsMD, "workspace root guidance")
+		}
+		if set.AgentsMD != "workspace agents guidance" {
+			t.Errorf("Scan(%q) AgentsMD = %q, want %q", root, set.AgentsMD, "workspace agents guidance")
+		}
+		if len(set.Skills) != 1 || set.Skills[0].Name != "demo" {
+			t.Errorf("Scan(%q) Skills = %+v, want [demo]", root, set.Skills)
+		}
+	}
+
+	emptyWS := t.TempDir()
+	set, err := Scan(filepath.Join(emptyWS, DefaultDir))
+	if err != nil {
+		t.Fatalf("Scan(emptyWS): %v", err)
+	}
+	if set.RootAgentsMD != "" || set.AgentsMD != "" || len(set.Skills) != 0 {
+		t.Errorf("empty workspace must not read CWD AGENTS.md, got %+v", set)
+	}
+}

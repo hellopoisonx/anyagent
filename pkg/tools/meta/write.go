@@ -6,7 +6,6 @@ import (
 
 	"anyagent/pkg/ai"
 	"anyagent/pkg/resource"
-	"anyagent/pkg/resource/builtin"
 	"anyagent/pkg/tools"
 )
 
@@ -46,7 +45,7 @@ func (writeTool) Execute(ctx context.Context, args string) (string, error) {
 	if a.Path == "" {
 		return "", fmt.Errorf("write: path must not be empty")
 	}
-	link, err := resource.Normalize(a.Path, builtin.TypeFile)
+	link, err := resource.Normalize(a.Path, resource.TypeFile)
 	if err != nil {
 		return "", fmt.Errorf("write %s: %w", a.Path, err)
 	}

@@ -9,19 +9,11 @@
 package deepseek
 
 import (
-	"context"
 	"fmt"
-	"os"
 	"slices"
 
 	"anyagent/pkg/ai"
 	"anyagent/pkg/ai/api"
-)
-
-const (
-	id             = ai.AdapterID("deepseek")
-	defaultBaseURL = "https://api.deepseek.com"
-	envKey         = "DEEPSEEK_API_KEY"
 )
 
 // Effort aliases accepted by the API in addition to the canonical
@@ -32,10 +24,6 @@ const (
 	EffortUltra ai.Effort = "ultra"
 )
 
-// models follows the official docs: both models are thinking-mode by
-// default (effort high), 1M context, 384K max output; vision is
-// deepseek-flash only. Retired names (deepseek-v4-flash,
-// deepseek-v4-flash-vision-exp) still route to deepseek-flash.
 var models = []ai.Model{
 	{
 		ID:              "deepseek-flash",
@@ -61,66 +49,26 @@ var models = []ai.Model{
 	},
 }
 
-func init() { ai.Register(adapterImpl{}) }
-
-type adapterImpl struct{}
-
-func (adapterImpl) ID() ai.AdapterID { return id }
-
-func (adapterImpl) BaseURL() string { return defaultBaseURL }
-
-func (adapterImpl) APIKey(explicit string) string {
-	if explicit != "" {
-		return explicit
-	}
-	return os.Getenv(envKey)
+func init() {
+	ai.Register(api.ResponsesAdapter{
+		AdapterID:      "deepseek",
+		DefaultBaseURL: "https://api.deepseek.com",
+		EnvKey:         "DEEPSEEK_API_KEY",
+		Catalog:        models,
+		Validate:       func(model string, opts ai.Options) error { return checkEffort(model, opts.Effort) },
+	})
 }
 
-func (adapterImpl) Models() []ai.Model { return models }
-
-func (adapterImpl) Generate(ctx context.Context, model string, opts ai.Options, inputs []ai.Input) (ai.Result, error) {
-	if err := checkEffort(model, opts.Effort); err != nil {
-		return ai.Result{}, err
-	}
-	drv := api.New(adapterImpl{}.APIKey(opts.APIKey), model, driverOpts(opts)...)
-	return drv.Generate(ctx, inputs...)
-}
-
-func (adapterImpl) GenerateStream(ctx context.Context, model string, opts ai.Options, inputs []ai.Input) (ai.Streamer, error) {
-	if err := checkEffort(model, opts.Effort); err != nil {
-		return nil, err
-	}
-	drv := api.New(adapterImpl{}.APIKey(opts.APIKey), model, driverOpts(opts)...)
-	return drv.GenerateStream(ctx, inputs...)
-}
-
-// checkEffort rejects efforts the catalog model does not support before
-// any HTTP traffic.
 func checkEffort(model string, effort ai.Effort) error {
 	if effort == "" {
 		return nil
 	}
-	if m, ok := lookupModel(model); ok && !containsEffort(m.Efforts, effort) {
+	if m, ok := lookupModel(model); ok && !slices.Contains(m.Efforts, effort) {
 		return fmt.Errorf("ai/deepseek: model %q does not support effort %q", model, effort)
 	}
 	return nil
 }
 
-// driverOpts assembles the api client options for one request.
-func driverOpts(opts ai.Options) []api.Option {
-	baseURL := opts.BaseURL
-	if baseURL == "" {
-		baseURL = defaultBaseURL
-	}
-	drvOpts := []api.Option{api.WithBaseURL(baseURL), api.WithEffort(opts.Effort), api.WithTools(opts.Tools)}
-	if opts.Instructions != "" {
-		drvOpts = append(drvOpts, api.WithInstructions(opts.Instructions))
-	}
-	return drvOpts
-}
-
-// lookupModel finds a catalog entry by wire model name. Unknown names
-// (custom or retired aliases) pass through to the API unchecked.
 func lookupModel(id string) (ai.Model, bool) {
 	for _, m := range models {
 		if m.ID == id {
@@ -128,8 +76,4 @@ func lookupModel(id string) (ai.Model, bool) {
 		}
 	}
 	return ai.Model{}, false
-}
-
-func containsEffort(efforts []ai.Effort, e ai.Effort) bool {
-	return slices.Contains(efforts, e)
 }

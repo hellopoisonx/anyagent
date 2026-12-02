@@ -26,6 +26,11 @@ func TestInputsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal envelope: %v", err)
 	}
+	for _, wantKey := range []string{`"role"`, `"content"`, `"call_id"`, `"arguments"`, `"output"`, `"encrypted_content"`} {
+		if !strings.Contains(string(data), wantKey) {
+			t.Errorf("marshaled envelope missing snake_case key %s: %s", wantKey, data)
+		}
+	}
 	var decoded []InputJSON
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		t.Fatalf("unmarshal envelope: %v", err)

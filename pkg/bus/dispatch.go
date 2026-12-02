@@ -9,14 +9,68 @@ import (
 	"time"
 
 	"anyagent/pkg/logs"
+	"anyagent/pkg/telemetry"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 )
 
-// queueCapacity is the per-agent queue capacity; Publish blocks once full.
+type busMetrics struct {
+	eventsPublished metric.Int64Counter
+	handlerCalls    metric.Int64Counter
+	handlerDuration metric.Float64Histogram
+	queueDepth      metric.Int64UpDownCounter
+	calls           metric.Int64Counter
+	callDuration    metric.Float64Histogram
+}
+
+func newBusMetrics() busMetrics {
+	m := otel.Meter("anyagent/bus")
+	eventsPublished, _ := m.Int64Counter("anyagent.bus.events.published", metric.WithDescription("Total bus events published"))
+	handlerCalls, _ := m.Int64Counter("anyagent.bus.handler.calls", metric.WithDescription("Total bus subscriber handler invocations"))
+	handlerDuration, _ := m.Float64Histogram("anyagent.bus.handler.duration", metric.WithUnit("s"), metric.WithDescription("Bus subscriber handler duration"))
+	queueDepth, _ := m.Int64UpDownCounter("anyagent.bus.queue.depth", metric.WithDescription("Current queued events per tenant bus"))
+	calls, _ := m.Int64Counter("anyagent.bus.calls", metric.WithDescription("Total bus request/reply RPC calls"))
+	callDuration, _ := m.Float64Histogram("anyagent.bus.call.duration", metric.WithUnit("s"), metric.WithDescription("Bus request/reply RPC call duration"))
+	return busMetrics{
+		eventsPublished: eventsPublished,
+		handlerCalls:    handlerCalls,
+		handlerDuration: handlerDuration,
+		queueDepth:      queueDepth,
+		calls:           calls,
+		callDuration:    callDuration,
+	}
+}
+
+func (m busMetrics) recordCall(ctx context.Context, tenantID string, typ Type, status string, duration time.Duration) {
+	attrs := metric.WithAttributes(
+		attribute.String("anyagent.tenant_id", tenantLabel(tenantID)),
+		attribute.String("bus.event.type", string(typ)),
+		attribute.String("status", status),
+	)
+	cctx := context.WithoutCancel(ctx)
+	m.calls.Add(cctx, 1, attrs)
+	m.callDuration.Record(cctx, duration.Seconds(), attrs)
+}
+
+func tenantLabel(tenantID string) string {
+	if tenantID == "" {
+		return "unknown"
+	}
+	return tenantID
+}
+
+func isStreamDelta(typ Type) bool {
+	return typ == "web.run.frame" || typ == "agent.model_delta"
+}
+
 const queueCapacity = 256
 
 type queue struct {
+	mu sync.Mutex
 	ch chan rawEvent
 }
 
@@ -29,12 +83,51 @@ type closeHook struct {
 	fn func()
 }
 
-// subTable holds local pattern subscriptions and invokes matching handlers
-// sequentially with panic and error isolation. Shared by in-process dispatcher
-// and remote gRPC clientTransport.
+type closeHooks struct {
+	mu     sync.Mutex
+	closed bool
+	hooks  []*closeHook
+}
+
+func (h *closeHooks) add(fn func()) func() {
+	if fn == nil {
+		return func() {}
+	}
+	entry := &closeHook{fn: fn}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		fn()
+		return func() {}
+	}
+	h.hooks = append(h.hooks, entry)
+	h.mu.Unlock()
+	return func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		for i, cur := range h.hooks {
+			if cur == entry {
+				h.hooks = append(h.hooks[:i], h.hooks[i+1:]...)
+				break
+			}
+		}
+	}
+}
+
+func (h *closeHooks) close() []*closeHook {
+	h.mu.Lock()
+	h.closed = true
+	hooks := h.hooks
+	h.hooks = nil
+	h.mu.Unlock()
+	return hooks
+}
+
 type subTable struct {
-	mu   sync.RWMutex
-	subs []*subscription
+	tenantID string
+	metrics  busMetrics
+	mu       sync.RWMutex
+	subs     []*subscription
 }
 
 func (st *subTable) subscribe(pattern string, fn func(rawEvent) error) func() {
@@ -61,58 +154,111 @@ func (st *subTable) dispatch(e rawEvent) {
 	st.mu.RUnlock()
 	for _, s := range subs {
 		if match(s.pattern, e.Type) {
-			invokeSub(s, e)
+			st.invokeSub(s, e)
 		}
 	}
 }
 
-func invokeSub(s *subscription, e rawEvent) {
+func (st *subTable) invokeSub(s *subscription, e rawEvent) {
 	start := time.Now()
+	status := "ok"
 	defer func() {
 		if r := recover(); r != nil {
+			status = "panic"
 			logs.Error("bus: handler panic",
+				zap.String("anyagent.tenant_id", tenantLabel(st.tenantID)),
 				zap.String("pattern", s.pattern),
 				zap.String("type", string(e.Type)), zap.String("agent", e.AgentID),
 				zap.Uint64("seq", e.Seq), zap.Duration("elapsed", time.Since(start)),
 				zap.Any("panic", r))
 		}
+		attrs := metric.WithAttributes(
+			attribute.String("anyagent.tenant_id", tenantLabel(st.tenantID)),
+			attribute.String("bus.event.type", string(e.Type)),
+			attribute.String("status", status),
+		)
+		st.metrics.handlerCalls.Add(context.Background(), 1, attrs)
+		st.metrics.handlerDuration.Record(context.Background(), time.Since(start).Seconds(), attrs)
 	}()
 	err := s.fn(e)
-	logs.Info("bus: handler done",
-		zap.String("pattern", s.pattern),
-		zap.String("type", string(e.Type)), zap.String("agent", e.AgentID),
-		zap.Uint64("seq", e.Seq), zap.String("trace", e.TraceID),
-		zap.Duration("elapsed", time.Since(start)),
-		zap.Error(err))
-}
-
-type dispatcher struct {
-	mu     sync.Mutex // guards queues, closed, onClose; held across enqueue
-	seq    atomic.Uint64
-	queues map[string]*queue // key = AgentID; "" = tenant-level
-	closed bool
-	done   chan struct{}
-
-	subs subTable
-
-	wg      sync.WaitGroup // queue workers
-	onClose []*closeHook
-}
-
-func newDispatcher() *dispatcher {
-	return &dispatcher{
-		queues: make(map[string]*queue),
-		done:   make(chan struct{}),
+	if err != nil {
+		status = "error"
+		logs.Warn("bus: handler failed",
+			zap.String("anyagent.tenant_id", tenantLabel(st.tenantID)),
+			zap.String("pattern", s.pattern),
+			zap.String("type", string(e.Type)), zap.String("agent", e.AgentID),
+			zap.Uint64("seq", e.Seq), zap.String("correlation_id", e.CorrelationID),
+			zap.Duration("elapsed", time.Since(start)),
+			zap.Error(err))
+		return
+	}
+	if !isStreamDelta(e.Type) {
+		logs.Debug("bus: handler done",
+			zap.String("anyagent.tenant_id", tenantLabel(st.tenantID)),
+			zap.String("pattern", s.pattern),
+			zap.String("type", string(e.Type)), zap.String("agent", e.AgentID),
+			zap.Uint64("seq", e.Seq), zap.String("correlation_id", e.CorrelationID),
+			zap.Duration("elapsed", time.Since(start)))
 	}
 }
 
-// publish enqueues ev onto agentID's queue. d.mu is held across the send so
-// Close can never close a channel with an in-flight sender.
-func (d *dispatcher) publish(ctx context.Context, typ Type, agentID, traceID string, payload json.RawMessage) (uint64, error) {
+type dispatcher struct {
+	tenantID string
+	metrics  busMetrics
+	mu       sync.RWMutex
+	seq      atomic.Uint64
+	queues   map[string]*queue
+	closed   atomic.Bool
+	closing  chan struct{}
+	done     chan struct{}
+
+	subs subTable
+
+	wg    sync.WaitGroup
+	hooks closeHooks
+}
+
+func newDispatcher(tenantID string) *dispatcher {
+	m := newBusMetrics()
+	return &dispatcher{
+		tenantID: tenantID,
+		metrics:  m,
+		queues:   make(map[string]*queue),
+		closing:  make(chan struct{}),
+		done:     make(chan struct{}),
+		subs:     subTable{tenantID: tenantID, metrics: m},
+	}
+}
+
+func (d *dispatcher) recordPublish(ctx context.Context, typ Type, status string) {
+	d.metrics.eventsPublished.Add(context.WithoutCancel(ctx), 1, metric.WithAttributes(
+		attribute.String("anyagent.tenant_id", tenantLabel(d.tenantID)),
+		attribute.String("bus.event.type", string(typ)),
+		attribute.String("status", status),
+	))
+}
+
+func (d *dispatcher) recordCall(ctx context.Context, typ Type, status string, duration time.Duration) {
+	d.metrics.recordCall(ctx, d.tenantID, typ, status, duration)
+}
+
+// acquireQueue returns the agent's queue together with an unlock func that
+// releases d.mu.RLock. Callers must invoke unlock() when ok is true.
+func (d *dispatcher) acquireQueue(agentID string) (*queue, func(), bool) {
+	d.mu.RLock()
+	if d.closed.Load() {
+		d.mu.RUnlock()
+		return nil, nil, false
+	}
+	if q, ok := d.queues[agentID]; ok {
+		return q, d.mu.RUnlock, true
+	}
+	d.mu.RUnlock()
+
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closed {
-		return 0, ErrClosed
+	if d.closed.Load() {
+		d.mu.Unlock()
+		return nil, nil, false
 	}
 	q, ok := d.queues[agentID]
 	if !ok {
@@ -121,42 +267,84 @@ func (d *dispatcher) publish(ctx context.Context, typ Type, agentID, traceID str
 		d.wg.Add(1)
 		go d.worker(q)
 	}
+	d.mu.Unlock()
+
+	d.mu.RLock()
+	if d.closed.Load() {
+		d.mu.RUnlock()
+		return nil, nil, false
+	}
+	return q, d.mu.RUnlock, true
+}
+
+func (d *dispatcher) publish(ctx context.Context, typ Type, agentID, correlationID string, payload json.RawMessage) (uint64, error) {
+	q, unlock, ok := d.acquireQueue(agentID)
+	if !ok {
+		d.recordPublish(ctx, typ, "closed")
+		return 0, ErrClosed
+	}
+	defer unlock()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if d.closed.Load() {
+		d.recordPublish(ctx, typ, "closed")
+		return 0, ErrClosed
+	}
+
 	ev := rawEvent{
-		Seq:     d.seq.Add(1),
-		Type:    typ,
-		AgentID: agentID,
-		TraceID: traceID,
-		Time:    time.Now(),
-		Payload: payload,
+		Seq:           d.seq.Add(1),
+		Type:          typ,
+		AgentID:       agentID,
+		CorrelationID: correlationID,
+		TraceContext:  telemetry.InjectMap(ctx),
+		Time:          time.Now(),
+		Payload:       payload,
 	}
 	select {
 	case q.ch <- ev:
-		logs.Info("bus: event published",
-			zap.String("type", string(typ)), zap.String("agent", agentID),
-			zap.Uint64("seq", ev.Seq), zap.String("trace", ev.TraceID),
-			zap.Int("payload_bytes", len(payload)))
+		tid := tenantLabel(d.tenantID)
+		d.recordPublish(ctx, typ, "ok")
+		d.metrics.queueDepth.Add(ctx, 1, metric.WithAttributes(attribute.String("anyagent.tenant_id", tid)))
+		if !isStreamDelta(typ) {
+			if span := trace.SpanFromContext(ctx); span.IsRecording() {
+				span.AddEvent("bus.publish", trace.WithAttributes(
+					attribute.String("anyagent.tenant_id", tid),
+					attribute.String("bus.event.type", string(typ)),
+					attribute.String("anyagent.agent_id", agentID),
+					attribute.Int64("bus.seq", int64(ev.Seq)),
+					attribute.Int("bus.payload.bytes", len(payload)),
+				))
+			}
+			logs.Info("bus: event published",
+				logs.TraceField(ctx),
+				zap.String("anyagent.tenant_id", tid),
+				zap.String("type", string(typ)), zap.String("agent", agentID),
+				zap.Uint64("seq", ev.Seq), zap.String("correlation_id", ev.CorrelationID),
+				zap.Int("payload_bytes", len(payload)))
+		}
 		return ev.Seq, nil
+	case <-d.closing:
+		d.recordPublish(ctx, typ, "closed")
+		return 0, ErrClosed
 	case <-ctx.Done():
+		d.recordPublish(ctx, typ, "canceled")
 		return 0, ctx.Err()
 	}
 }
 
-// close stops all workers after draining pending events. Idempotent.
 func (d *dispatcher) close() error {
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
+	if d.closed.Swap(true) {
 		<-d.done
 		return nil
 	}
-	d.closed = true
+	close(d.closing)
+	d.mu.Lock()
 	for _, q := range d.queues {
 		close(q.ch)
 	}
-	hooks := d.onClose
-	d.onClose = nil
 	d.mu.Unlock()
 	d.wg.Wait()
+	hooks := d.hooks.close()
 	close(d.done)
 	for _, h := range hooks {
 		h.fn()
@@ -165,46 +353,32 @@ func (d *dispatcher) close() error {
 }
 
 func (d *dispatcher) addCloseHook(fn func()) func() {
-	if fn == nil {
-		return func() {}
-	}
-	h := &closeHook{fn: fn}
-	d.mu.Lock()
-	closed := d.closed
-	if !closed {
-		d.onClose = append(d.onClose, h)
-	}
-	d.mu.Unlock()
-	if closed {
-		fn()
-		return func() {}
-	}
-	return func() {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		for i, cur := range d.onClose {
-			if cur == h {
-				d.onClose = append(d.onClose[:i], d.onClose[i+1:]...)
-				break
-			}
-		}
-	}
+	return d.hooks.add(fn)
 }
 
 func (d *dispatcher) worker(q *queue) {
 	defer d.wg.Done()
+	tidAttr := metric.WithAttributes(attribute.String("anyagent.tenant_id", tenantLabel(d.tenantID)))
 	for e := range q.ch {
+		d.metrics.queueDepth.Add(context.Background(), -1, tidAttr)
 		d.subs.dispatch(e)
 	}
 }
 
-func (d *dispatcher) subscribe(pattern string, fn func(rawEvent) error) func() {
-	return d.subs.subscribe(pattern, fn)
+func (d *dispatcher) subscribe(ctx context.Context, pattern string, fn func(rawEvent) error) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return func() {}, err
+	}
+	d.mu.RLock()
+	if d.closed.Load() {
+		d.mu.RUnlock()
+		return func() {}, ErrClosed
+	}
+	unsub := d.subs.subscribe(pattern, fn)
+	d.mu.RUnlock()
+	return unsub, nil
 }
 
-// fifo is an unbounded, non-blocking-push FIFO queue that drains pending items
-// on close. Used on gRPC stream boundaries so network readers/dispatchers never
-// deadlock against re-entrant subscriber handlers.
 type fifo[T any] struct {
 	mu     sync.Mutex
 	items  []T
@@ -267,8 +441,6 @@ func (f *fifo[T]) close() {
 	f.mu.Unlock()
 }
 
-// match reports whether an event of type typ reaches a subscriber
-// registered with pattern.
 func match(pattern string, typ Type) bool {
 	switch {
 	case pattern == "*":

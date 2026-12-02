@@ -3,7 +3,16 @@ package resource
 import (
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
+)
+
+// Well-known resource URI schemes implemented by built-in resolvers.
+const (
+	TypeFile     = "file"
+	TypeManifest = "manifest"
+	TypeAgent    = "agent"
+	TypeTime     = "time"
 )
 
 type Link struct {
@@ -28,6 +37,36 @@ func (l Link) String() string {
 		b.WriteString(l.Fragment)
 	}
 	return b.String()
+}
+
+// QueryInt parses query parameter key as a non-negative integer.
+func (l Link) QueryInt(key string) (int, bool, error) {
+	raw := l.Query.Get(key)
+	if raw == "" {
+		return 0, false, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 {
+		return 0, false, fmt.Errorf("%w: %s: expected non-negative integer, got %q", ErrInvalidLink, key, raw)
+	}
+	return v, true, nil
+}
+
+// QueryBool reports whether query parameter key is explicitly "true".
+func (l Link) QueryBool(key string) bool {
+	return l.Query.Get(key) == "true"
+}
+
+// SetQueryDefault sets query parameter key to value when value is non-empty
+// and key is not already present on l.
+func (l *Link) SetQueryDefault(key, value string) {
+	if value == "" || l.Query.Get(key) != "" {
+		return
+	}
+	if l.Query == nil {
+		l.Query = url.Values{}
+	}
+	l.Query.Set(key, value)
 }
 
 func Format(typ, path string) string {

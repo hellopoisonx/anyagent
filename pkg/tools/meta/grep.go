@@ -6,7 +6,6 @@ import (
 
 	"anyagent/pkg/ai"
 	"anyagent/pkg/resource"
-	"anyagent/pkg/resource/builtin"
 	"anyagent/pkg/tools"
 )
 
@@ -58,7 +57,7 @@ func (grepTool) Execute(ctx context.Context, args string) (string, error) {
 	if a.Path == "" {
 		a.Path = "."
 	}
-	link, err := resource.Normalize(a.Path, builtin.TypeFile)
+	link, err := resource.Normalize(a.Path, resource.TypeFile)
 	if err != nil {
 		return "", fmt.Errorf("grep %s: %w", a.Path, err)
 	}

@@ -78,6 +78,7 @@ type WireEvent struct {
 	TraceId       string                 `protobuf:"bytes,4,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
 	TimeUnixNano  int64                  `protobuf:"varint,5,opt,name=time_unix_nano,json=timeUnixNano,proto3" json:"time_unix_nano,omitempty"`
 	Payload       []byte                 `protobuf:"bytes,6,opt,name=payload,proto3" json:"payload,omitempty"`
+	TraceContext  map[string]string      `protobuf:"bytes,7,rep,name=trace_context,json=traceContext,proto3" json:"trace_context,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -154,6 +155,13 @@ func (x *WireEvent) GetPayload() []byte {
 	return nil
 }
 
+func (x *WireEvent) GetTraceContext() map[string]string {
+	if x != nil {
+		return x.TraceContext
+	}
+	return nil
+}
+
 type PublishRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	TenantId      string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
@@ -161,6 +169,7 @@ type PublishRequest struct {
 	AgentId       string                 `protobuf:"bytes,3,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
 	TraceId       string                 `protobuf:"bytes,4,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
 	Payload       []byte                 `protobuf:"bytes,5,opt,name=payload,proto3" json:"payload,omitempty"`
+	TraceContext  map[string]string      `protobuf:"bytes,6,rep,name=trace_context,json=traceContext,proto3" json:"trace_context,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -226,6 +235,13 @@ func (x *PublishRequest) GetTraceId() string {
 func (x *PublishRequest) GetPayload() []byte {
 	if x != nil {
 		return x.Payload
+	}
+	return nil
+}
+
+func (x *PublishRequest) GetTraceContext() map[string]string {
+	if x != nil {
+		return x.TraceContext
 	}
 	return nil
 }
@@ -524,20 +540,28 @@ var File_bus_proto protoreflect.FileDescriptor
 
 const file_bus_proto_rawDesc = "" +
 	"\n" +
-	"\tbus.proto\x12\x0fanyagent.bus.v1\"\xa7\x01\n" +
+	"\tbus.proto\x12\x0fanyagent.bus.v1\"\xbb\x02\n" +
 	"\tWireEvent\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12\x19\n" +
 	"\bagent_id\x18\x03 \x01(\tR\aagentId\x12\x19\n" +
 	"\btrace_id\x18\x04 \x01(\tR\atraceId\x12$\n" +
 	"\x0etime_unix_nano\x18\x05 \x01(\x03R\ftimeUnixNano\x12\x18\n" +
-	"\apayload\x18\x06 \x01(\fR\apayload\"\x91\x01\n" +
+	"\apayload\x18\x06 \x01(\fR\apayload\x12Q\n" +
+	"\rtrace_context\x18\a \x03(\v2,.anyagent.bus.v1.WireEvent.TraceContextEntryR\ftraceContext\x1a?\n" +
+	"\x11TraceContextEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xaa\x02\n" +
 	"\x0ePublishRequest\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12\x19\n" +
 	"\bagent_id\x18\x03 \x01(\tR\aagentId\x12\x19\n" +
 	"\btrace_id\x18\x04 \x01(\tR\atraceId\x12\x18\n" +
-	"\apayload\x18\x05 \x01(\fR\apayload\"#\n" +
+	"\apayload\x18\x05 \x01(\fR\apayload\x12V\n" +
+	"\rtrace_context\x18\x06 \x03(\v21.anyagent.bus.v1.PublishRequest.TraceContextEntryR\ftraceContext\x1a?\n" +
+	"\x11TraceContextEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"#\n" +
 	"\x0fPublishResponse\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\"\x91\x01\n" +
 	"\rStreamRequest\x12\x1b\n" +
@@ -578,7 +602,7 @@ func file_bus_proto_rawDescGZIP() []byte {
 }
 
 var file_bus_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_bus_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_bus_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_bus_proto_goTypes = []any{
 	(SubAction)(0),              // 0: anyagent.bus.v1.SubAction
 	(*WireEvent)(nil),           // 1: anyagent.bus.v1.WireEvent
@@ -588,21 +612,25 @@ var file_bus_proto_goTypes = []any{
 	(*StreamResponse)(nil),      // 5: anyagent.bus.v1.StreamResponse
 	(*CloseTenantRequest)(nil),  // 6: anyagent.bus.v1.CloseTenantRequest
 	(*CloseTenantResponse)(nil), // 7: anyagent.bus.v1.CloseTenantResponse
+	nil,                         // 8: anyagent.bus.v1.WireEvent.TraceContextEntry
+	nil,                         // 9: anyagent.bus.v1.PublishRequest.TraceContextEntry
 }
 var file_bus_proto_depIdxs = []int32{
-	0, // 0: anyagent.bus.v1.StreamRequest.action:type_name -> anyagent.bus.v1.SubAction
-	1, // 1: anyagent.bus.v1.StreamResponse.event:type_name -> anyagent.bus.v1.WireEvent
-	2, // 2: anyagent.bus.v1.BusService.Publish:input_type -> anyagent.bus.v1.PublishRequest
-	4, // 3: anyagent.bus.v1.BusService.Stream:input_type -> anyagent.bus.v1.StreamRequest
-	6, // 4: anyagent.bus.v1.BusService.CloseTenant:input_type -> anyagent.bus.v1.CloseTenantRequest
-	3, // 5: anyagent.bus.v1.BusService.Publish:output_type -> anyagent.bus.v1.PublishResponse
-	5, // 6: anyagent.bus.v1.BusService.Stream:output_type -> anyagent.bus.v1.StreamResponse
-	7, // 7: anyagent.bus.v1.BusService.CloseTenant:output_type -> anyagent.bus.v1.CloseTenantResponse
-	5, // [5:8] is the sub-list for method output_type
-	2, // [2:5] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	8, // 0: anyagent.bus.v1.WireEvent.trace_context:type_name -> anyagent.bus.v1.WireEvent.TraceContextEntry
+	9, // 1: anyagent.bus.v1.PublishRequest.trace_context:type_name -> anyagent.bus.v1.PublishRequest.TraceContextEntry
+	0, // 2: anyagent.bus.v1.StreamRequest.action:type_name -> anyagent.bus.v1.SubAction
+	1, // 3: anyagent.bus.v1.StreamResponse.event:type_name -> anyagent.bus.v1.WireEvent
+	2, // 4: anyagent.bus.v1.BusService.Publish:input_type -> anyagent.bus.v1.PublishRequest
+	4, // 5: anyagent.bus.v1.BusService.Stream:input_type -> anyagent.bus.v1.StreamRequest
+	6, // 6: anyagent.bus.v1.BusService.CloseTenant:input_type -> anyagent.bus.v1.CloseTenantRequest
+	3, // 7: anyagent.bus.v1.BusService.Publish:output_type -> anyagent.bus.v1.PublishResponse
+	5, // 8: anyagent.bus.v1.BusService.Stream:output_type -> anyagent.bus.v1.StreamResponse
+	7, // 9: anyagent.bus.v1.BusService.CloseTenant:output_type -> anyagent.bus.v1.CloseTenantResponse
+	7, // [7:10] is the sub-list for method output_type
+	4, // [4:7] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_bus_proto_init() }
@@ -621,7 +649,7 @@ func file_bus_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_bus_proto_rawDesc), len(file_bus_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   7,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

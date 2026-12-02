@@ -1,0 +1,368 @@
+{
+  "uid": "anyagent-context",
+  "title": "AnyAgent Context & Payloads",
+  "tags": ["anyagent", "opentelemetry", "loki", "context", "payload"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "editable": true,
+  "links": [
+    {
+      "title": "AnyAgent Overview",
+      "type": "link",
+      "url": "/d/anyagent-overview",
+      "icon": "dashboard",
+      "includeVars": true,
+      "keepTime": true
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "tenant",
+        "label": "Tenant",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "prometheus" },
+        "definition": "label_values(anyagent_tenant_id)",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(anyagent_tenant_id)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": ["All"],
+          "value": ["$__all"]
+        },
+        "sort": 1
+      },
+      {
+        "name": "agent_id",
+        "label": "Agent ID",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "selected": false,
+          "text": "",
+          "value": ""
+        }
+      },
+      {
+        "name": "run_id",
+        "label": "Run ID",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "selected": false,
+          "text": "",
+          "value": ""
+        }
+      },
+      {
+        "name": "search",
+        "label": "Search (regex)",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "selected": false,
+          "text": "",
+          "value": ""
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Context Snapshots",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(count_over_time({service_name=~\"anyagent.*\"} | anyagent_log_kind=\"raw_context\" | anyagent_tenant_id=~\"$tenant\" | anyagent_agent_id=~\".*$agent_id.*\" | anyagent_run_id=~\".*$run_id.*\" [$__range]))",
+          "queryType": "instant"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "decimals": 0, "noValue": "0" },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "LLM Request Payloads",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(count_over_time({service_name=~\"anyagent.*\"} | anyagent_log_kind=\"raw_request_payload\" | anyagent_tenant_id=~\"$tenant\" | anyagent_agent_id=~\".*$agent_id.*\" | anyagent_run_id=~\".*$run_id.*\" [$__range]))",
+          "queryType": "instant"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "decimals": 0, "noValue": "0" },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Max Request Payload Size",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(max_over_time({service_name=~\"anyagent.*\"} | anyagent_log_kind=\"raw_request_payload\" | anyagent_tenant_id=~\"$tenant\" | anyagent_agent_id=~\".*$agent_id.*\" | anyagent_run_id=~\".*$run_id.*\" | unwrap payload_bytes [$__range]))",
+          "queryType": "instant"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "decbytes", "decimals": 1, "noValue": "0 B" },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "OTel Log Records",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(count_over_time({service_name=~\"anyagent.*\"} | anyagent_tenant_id=~\"$tenant\" [$__range]))",
+          "queryType": "instant"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "decimals": 0, "noValue": "0" },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"] },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 100,
+      "type": "row",
+      "title": "Raw Assembled Context (原始上下文)",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 4 }
+    },
+    {
+      "id": 5,
+      "type": "logs",
+      "title": "Raw Assembled Context (Click row to inspect full JSON & Trace)",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 12, "w": 24, "x": 0, "y": 5 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service_name=~\"anyagent.*\"} | anyagent_log_kind=\"raw_context\" | anyagent_tenant_id=~\"$tenant\" | anyagent_agent_id=~\".*$agent_id.*\" | anyagent_run_id=~\".*$run_id.*\" |~ \"$search\""
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": true,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      }
+    },
+    {
+      "id": 101,
+      "type": "row",
+      "title": "Raw LLM Request Payload (原始请求 Payload)",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 17 }
+    },
+    {
+      "id": 6,
+      "type": "logs",
+      "title": "Raw LLM Wire Request Payloads (Click row to inspect exact HTTP JSON & Trace)",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 12, "w": 24, "x": 0, "y": 18 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service_name=~\"anyagent.*\"} | anyagent_log_kind=\"raw_request_payload\" | anyagent_tenant_id=~\"$tenant\" | anyagent_agent_id=~\".*$agent_id.*\" | anyagent_run_id=~\".*$run_id.*\" |~ \"$search\""
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": true,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      }
+    },
+    {
+      "id": 104,
+      "type": "row",
+      "title": "Raw LLM Response & Tool Payloads (原始响应与工具载荷)",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 30 }
+    },
+    {
+      "id": 10,
+      "type": "logs",
+      "title": "Raw LLM Wire Response Payloads",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 10, "w": 12, "x": 0, "y": 31 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service_name=~\"anyagent.*\"} | anyagent_log_kind=\"raw_response_payload\" | anyagent_tenant_id=~\"$tenant\" | anyagent_agent_id=~\".*$agent_id.*\" | anyagent_run_id=~\".*$run_id.*\" |~ \"$search\""
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": true,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      }
+    },
+    {
+      "id": 11,
+      "type": "logs",
+      "title": "Raw Tool Call & Output Payloads",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 10, "w": 12, "x": 12, "y": 31 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service_name=~\"anyagent.*\"} | anyagent_log_kind=\"raw_tool_payload\" | anyagent_tenant_id=~\"$tenant\" | anyagent_agent_id=~\".*$agent_id.*\" | anyagent_run_id=~\".*$run_id.*\" |~ \"$search\""
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": true,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      }
+    },
+    {
+      "id": 102,
+      "type": "row",
+      "title": "Context & Payload Trends",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 41 }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Context & Request Payload Size",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 31 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (anyagent_tenant_id, anyagent_agent_id) (max_over_time({service_name=~\"anyagent.*\"} | anyagent_log_kind=\"raw_context\" | anyagent_tenant_id=~\"$tenant\" | anyagent_agent_id=~\".*$agent_id.*\" | unwrap payload_bytes [$__interval]))",
+          "legendFormat": "context {{anyagent_tenant_id}}/{{anyagent_agent_id}}"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (anyagent_tenant_id, anyagent_agent_id) (max_over_time({service_name=~\"anyagent.*\"} | anyagent_log_kind=\"raw_request_payload\" | anyagent_tenant_id=~\"$tenant\" | anyagent_agent_id=~\".*$agent_id.*\" | unwrap payload_bytes [$__interval]))",
+          "legendFormat": "request {{anyagent_tenant_id}}/{{anyagent_agent_id}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "decbytes", "min": 0 },
+        "overrides": []
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Context Inputs Count per Turn",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 31 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (anyagent_tenant_id, anyagent_agent_id) (max_over_time({service_name=~\"anyagent.*\"} | anyagent_log_kind=\"raw_context\" | anyagent_tenant_id=~\"$tenant\" | anyagent_agent_id=~\".*$agent_id.*\" | unwrap anyagent_context_inputs [$__interval]))",
+          "legendFormat": "{{anyagent_tenant_id}}/{{anyagent_agent_id}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short", "decimals": 0, "min": 0 },
+        "overrides": []
+      }
+    },
+    {
+      "id": 103,
+      "type": "row",
+      "title": "Application Logs (Zap via OTel)",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 38 }
+    },
+    {
+      "id": 9,
+      "type": "logs",
+      "title": "Service Logs (anyagent / worker / node-agent)",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 11, "w": 24, "x": 0, "y": 39 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service_name=~\"anyagent.*\"} | anyagent_log_kind=\"\" | anyagent_tenant_id=~\"$tenant\" |~ \"$search\""
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "showCommonLabels": false,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": false,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      }
+    }
+  ]
+}

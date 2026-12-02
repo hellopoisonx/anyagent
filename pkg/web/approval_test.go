@@ -5,8 +5,6 @@ package web
 // the SSE stream is still open, and a verdict resumes the cycle.
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,118 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"anyagent/pkg/bus"
+	_ "anyagent/pkg/resource/builtin"
 	_ "anyagent/pkg/tools/meta" // register the real meta tools (bash, write, read, …)
 )
-
-// callTurn renders a turn whose only output item is a function_call.
-func callTurn(callID, name string, args map[string]any) string {
-	raw, _ := json.Marshal(args)
-	call, _ := json.Marshal(map[string]any{
-		"type": "function_call", "id": "fc-" + callID, "call_id": callID, "name": name,
-		"arguments": string(raw), "status": "completed",
-	})
-	return sse(completedBody("[" + string(call) + "]"))
-}
-
-// requestJSON sends body (nil = none) with method and returns the response.
-func requestJSON(t *testing.T, client *http.Client, method, url string, body any) *http.Response {
-	t.Helper()
-	var reader io.Reader
-	if body != nil {
-		raw, err := json.Marshal(body)
-		if err != nil {
-			t.Fatalf("marshal %s body: %v", method, err)
-		}
-		reader = bytes.NewReader(raw)
-	}
-	req, err := http.NewRequestWithContext(context.Background(), method, url, reader)
-	if err != nil {
-		t.Fatalf("%s %s: %v", method, url, err)
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("%s %s: %v", method, url, err)
-	}
-	return resp
-}
-
-func decodeJSON(t *testing.T, resp *http.Response, v any) {
-	t.Helper()
-	defer resp.Body.Close()
-	if err := json.NewDecoder(resp.Body).Decode(v); err != nil {
-		t.Fatalf("decode %s: %v", resp.Request.URL, err)
-	}
-}
-
-func expectStatus(t *testing.T, resp *http.Response, want int) {
-	t.Helper()
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != want {
-		t.Errorf("%s %s: status %d, want %d (body %s)", resp.Request.Method, resp.Request.URL, resp.StatusCode, want, body)
-	}
-}
-
-// sseReader decodes SSE events as the server flushes them.
-type sseReader struct{ sc *bufio.Scanner }
-
-func newSSEReader(resp *http.Response) *sseReader {
-	sc := bufio.NewScanner(resp.Body)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	return &sseReader{sc: sc}
-}
-
-func (r *sseReader) decode(t *testing.T, line string) map[string]any {
-	t.Helper()
-	var e map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &e); err != nil {
-		t.Fatalf("decode SSE event %q: %v", line, err)
-	}
-	return e
-}
-
-// expect returns the next event of kind; an approval event, tool activity or
-// error arriving first means the stream deviated from the expected sequence.
-func (r *sseReader) expect(t *testing.T, kind string) map[string]any {
-	t.Helper()
-	for r.sc.Scan() {
-		line := r.sc.Text()
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		e := r.decode(t, line)
-		if typ, _ := e["type"].(string); typ == kind {
-			return e
-		}
-		switch e["type"] {
-		case "approval_required", "approval_resolved", "tool_call", "tool_result", "error":
-			t.Fatalf("unexpected %v event while waiting for %s: %v", e["type"], kind, e)
-		}
-	}
-	t.Fatalf("SSE stream closed while waiting for %s: %v", kind, r.sc.Err())
-	return nil
-}
-
-// drain reads the rest of the stream, failing on error events.
-func (r *sseReader) drain(t *testing.T) {
-	t.Helper()
-	for r.sc.Scan() {
-		line := r.sc.Text()
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		if e := r.decode(t, line); e["type"] == "error" {
-			t.Fatalf("stream reported error: %v", e)
-		}
-	}
-	if err := r.sc.Err(); err != nil {
-		t.Fatalf("read SSE body: %v", err)
-	}
-}
 
 type pendingApproval struct {
 	CallID     string `json:"callID"`
@@ -145,7 +34,7 @@ type approvalEnv struct {
 	client  *http.Client
 	base    string
 	agentID string
-	mode    string // approvalMode reported at creation
+	mode    string
 	fake    *fakeProvider
 }
 
@@ -155,9 +44,8 @@ func newApprovalEnv(t *testing.T, approvalMode string, script ...string) *approv
 	fake := &fakeProvider{script: script}
 	provider := httptest.NewServer(http.HandlerFunc(fake.handler))
 	t.Cleanup(provider.Close)
-	buses := bus.NewManager()
-	t.Cleanup(func() { _ = buses.Close() })
-	httpSrv := httptest.NewServer(New(buses).Routes())
+	buses := newWorkerBuses(t)
+	httpSrv := httptest.NewServer(New(buses, WithInsecureNoAuth()).Routes())
 	t.Cleanup(httpSrv.Close)
 
 	client := &http.Client{Timeout: 30 * time.Second}
@@ -176,8 +64,6 @@ func newApprovalEnv(t *testing.T, approvalMode string, script ...string) *approv
 	}
 
 	env := &approvalEnv{t: t, client: client, base: httpSrv.URL, agentID: created.ID, mode: created.ApprovalMode, fake: fake}
-	// Runs last-to-first: deleting the session denies any approval a failing
-	// test left parked, so the servers below can actually close.
 	t.Cleanup(func() {
 		if resp, err := client.Do(env.newRequest(http.MethodDelete, env.agentURL(), nil)); err == nil {
 			resp.Body.Close()
@@ -194,31 +80,19 @@ func (e *approvalEnv) newRequest(method, url string, body io.Reader) *http.Reque
 	return req
 }
 
-func (e *approvalEnv) agentURL() string { return e.base + "/api/agents/" + e.agentID }
-
-func (e *approvalEnv) runsURL() string { return e.agentURL() + "/runs" }
-
+func (e *approvalEnv) agentURL() string     { return e.base + "/api/agents/" + e.agentID }
+func (e *approvalEnv) runsURL() string      { return e.agentURL() + "/runs" }
 func (e *approvalEnv) approvalsURL() string { return e.agentURL() + "/approvals" }
 
 func (e *approvalEnv) runBody(input string) io.Reader {
 	return strings.NewReader(`{"input":` + mustJSON(e.t, input) + `}`)
 }
 
-func mustJSON(t *testing.T, v any) string {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		t.Fatalf("marshal %v: %v", v, err)
-	}
-	return string(raw)
-}
-
-// startRun POSTs a run and returns its live SSE stream.
 func (e *approvalEnv) startRun(input string) *sseReader {
 	e.t.Helper()
 	return e.startRunWith(context.Background(), input)
 }
 
-// startRunWith is startRun under a caller-owned context.
 func (e *approvalEnv) startRunWith(ctx context.Context, input string) *sseReader {
 	e.t.Helper()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.runsURL(), e.runBody(input))
@@ -237,8 +111,6 @@ func (e *approvalEnv) startRunWith(ctx context.Context, input string) *sseReader
 	return newSSEReader(resp)
 }
 
-// startRunEventually is startRun retrying while the previous run is still
-// releasing the session's single-run slot.
 func (e *approvalEnv) startRunEventually(input string) *sseReader {
 	e.t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -276,7 +148,6 @@ func (e *approvalEnv) pending() []pendingApproval {
 	return list
 }
 
-// resolve submits a verdict for callID and returns the status and body.
 func (e *approvalEnv) resolve(callID string, body any) (int, map[string]any) {
 	e.t.Helper()
 	resp := requestJSON(e.t, e.client, http.MethodPost, e.approvalsURL()+"/"+callID, body)
@@ -312,8 +183,6 @@ func TestApprovalPromptAndApproveOverHTTP(t *testing.T) {
 		t.Errorf("approval_required carries a verdict: %v", prompt)
 	}
 
-	// The prompt is visible over REST while the run is parked, and neither
-	// listing nor resolving takes the run slot.
 	if pending := env.pending(); len(pending) != 1 || pending[0].CallID != "call_1" || pending[0].Permission != "exec" || !strings.Contains(pending[0].Arguments, "approved-run") {
 		t.Errorf("pending approvals = %+v, want call_1", pending)
 	}
@@ -342,7 +211,6 @@ func TestApprovalPromptAndApproveOverHTTP(t *testing.T) {
 		t.Errorf("done = %v", done)
 	}
 
-	// Settled: nothing is pending and the verdict cannot be replayed.
 	if pending := env.pending(); len(pending) != 0 {
 		t.Errorf("approvals still pending after the run: %+v", pending)
 	}
@@ -410,8 +278,6 @@ func TestApprovalAskRemembersOverHTTP(t *testing.T) {
 	}
 	events.expect(t, "tool_result")
 
-	// The remembered approval covers the next write: no second prompt, the
-	// stream goes straight from the call to its result.
 	if call := events.expect(t, "tool_call"); call["callID"] != "call_2" {
 		t.Fatalf("tool_call = %v, want call_2", call)
 	}
@@ -435,9 +301,6 @@ func TestApprovalAskRemembersOverHTTP(t *testing.T) {
 	}
 }
 
-// TestApprovalGatesAsyncCallOverHTTP: an async call parks before the
-// executor hands out its placeholder, so nothing starts in the background
-// until the user approves.
 func TestApprovalGatesAsyncCallOverHTTP(t *testing.T) {
 	env := newApprovalEnv(t, "write",
 		callTurn("call_1", "bash", map[string]any{"command": "echo bg-run", "async": true}),
@@ -447,7 +310,7 @@ func TestApprovalGatesAsyncCallOverHTTP(t *testing.T) {
 	events := env.startRun("defer the command")
 
 	events.expect(t, "tool_call")
-	events.expect(t, "approval_required") // expect fails on an earlier tool_result
+	events.expect(t, "approval_required")
 	if status, _ := env.resolve("call_1", map[string]any{"approved": true}); status != http.StatusOK {
 		t.Fatalf("resolve: status %d, want 200", status)
 	}
@@ -457,96 +320,4 @@ func TestApprovalGatesAsyncCallOverHTTP(t *testing.T) {
 		t.Errorf("tool_result = %q, want the async placeholder once approved", out)
 	}
 	events.drain(t)
-}
-
-func TestApprovalCancelDropsPendingOverHTTP(t *testing.T) {
-	env := newApprovalEnv(t, "ask",
-		callTurn("call_1", "read", map[string]any{"path": "go.mod"}),
-		textTurn("recovered"),
-	)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	events := env.startRunWith(ctx, "read go.mod")
-
-	events.expect(t, "tool_call")
-	events.expect(t, "approval_required")
-	if pending := env.pending(); len(pending) != 1 {
-		t.Fatalf("pending approvals = %+v, want call_1", pending)
-	}
-
-	// Client disconnects: the parked approval is dropped and can no longer
-	// be resolved, and a late verdict is reported as unknown.
-	cancel()
-	deadline := time.Now().Add(5 * time.Second)
-	for len(env.pending()) != 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if pending := env.pending(); len(pending) != 0 {
-		t.Fatalf("approval outlived the canceled run: %+v", pending)
-	}
-	expectStatus(t, requestJSON(t, env.client, http.MethodPost, env.approvalsURL()+"/call_1", map[string]any{"approved": true}), http.StatusNotFound)
-
-	// The canceled run released the session's slot: a fresh cycle completes.
-	events = env.startRunEventually("read it again")
-	if done := events.expect(t, "done"); done["output"] != "recovered" {
-		t.Errorf("done = %v", done)
-	}
-}
-
-func TestApprovalEndpointsValidation(t *testing.T) {
-	env := newApprovalEnv(t, "", textTurn("unused"))
-	if env.mode != "yolo" {
-		t.Errorf("default approvalMode = %q, want yolo", env.mode)
-	}
-	if pending := env.pending(); len(pending) != 0 {
-		t.Errorf("a fresh session has pending approvals: %+v", pending)
-	}
-	// Backward compatible default: a run never prompts.
-	if done := env.startRun("just answer").expect(t, "done"); done["output"] != "unused" {
-		t.Errorf("done = %v", done)
-	}
-
-	// PATCH switches the mode at runtime, aliases included.
-	var updated struct {
-		ApprovalMode string `json:"approvalMode"`
-	}
-	resp := requestJSON(t, env.client, http.MethodPatch, env.agentURL(), map[string]string{"approvalMode": "read only"})
-	decodeJSON(t, resp, &updated)
-	if resp.StatusCode != http.StatusOK || updated.ApprovalMode != "read_only" {
-		t.Errorf("PATCH = %d %+v, want the canonical read_only", resp.StatusCode, updated)
-	}
-	var detail struct {
-		ApprovalMode string `json:"approvalMode"`
-	}
-	decodeJSON(t, requestJSON(t, env.client, http.MethodGet, env.agentURL(), nil), &detail)
-	if detail.ApprovalMode != "read_only" {
-		t.Errorf("detail approvalMode = %q, want read_only", detail.ApprovalMode)
-	}
-	var list []struct {
-		ID           string `json:"id"`
-		ApprovalMode string `json:"approvalMode"`
-	}
-	decodeJSON(t, requestJSON(t, env.client, http.MethodGet, env.base+"/api/agents", nil), &list)
-	found := false
-	for _, item := range list {
-		if item.ID == env.agentID {
-			found = item.ApprovalMode == "read_only"
-		}
-	}
-	if !found {
-		t.Errorf("session list = %+v, want %s with approvalMode read_only", list, env.agentID)
-	}
-
-	missing := env.base + "/api/agents/missing"
-	expectStatus(t, requestJSON(t, env.client, http.MethodPatch, env.agentURL(), map[string]string{"approvalMode": "bogus"}), http.StatusBadRequest)
-	expectStatus(t, requestJSON(t, env.client, http.MethodPatch, env.agentURL(), map[string]any{}), http.StatusBadRequest)
-	expectStatus(t, requestJSON(t, env.client, http.MethodPatch, missing, map[string]string{"approvalMode": "ask"}), http.StatusNotFound)
-	expectStatus(t, requestJSON(t, env.client, http.MethodPost, env.base+"/api/agents", map[string]string{
-		"adapter": "openai", "model": "gpt-test", "approvalMode": "bogus",
-	}), http.StatusBadRequest)
-
-	expectStatus(t, requestJSON(t, env.client, http.MethodPost, env.approvalsURL()+"/call_missing", map[string]any{"approved": true}), http.StatusNotFound)
-	expectStatus(t, requestJSON(t, env.client, http.MethodPost, env.approvalsURL()+"/call_missing", map[string]any{}), http.StatusBadRequest)
-	expectStatus(t, requestJSON(t, env.client, http.MethodGet, missing+"/approvals", nil), http.StatusNotFound)
-	expectStatus(t, requestJSON(t, env.client, http.MethodPost, missing+"/approvals/call_1", map[string]any{"approved": true}), http.StatusNotFound)
 }

@@ -4,20 +4,28 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-type textPayload struct{ Text string }
-type numPayload struct{ N int }
-type strPayload struct{ N string }
+type (
+	textPayload struct{ Text string }
+	numPayload  struct{ N int }
+	strPayload  struct{ N string }
+)
 
 // subText subscribes a handler forwarding matching events into ch.
-func subText(b *Bus, pattern string, ch chan Event[textPayload]) func() {
-	return Subscribe[textPayload](b, pattern, func(ctx context.Context, e Event[textPayload]) error {
+func subText(t *testing.T, b *Bus, pattern string, ch chan Event[textPayload]) func() {
+	t.Helper()
+	unsub, err := Subscribe(context.Background(), b, pattern, func(_ context.Context, e Event[textPayload]) error {
 		ch <- e
 		return nil
 	})
+	if err != nil {
+		t.Fatalf("Subscribe(%q): %v", pattern, err)
+	}
+	return unsub
 }
 
 func recvEvent[T any](t *testing.T, ch <-chan T, within time.Duration) T {
@@ -45,9 +53,9 @@ func TestPublishSubscribe(t *testing.T) {
 	b := New()
 	defer b.Close()
 	ch := make(chan Event[textPayload], 1)
-	subText(b, "agent.user_input", ch)
+	subText(t, b, "agent.user_input", ch)
 
-	seq, err := Publish(b, context.Background(), "agent.user_input", "a1", textPayload{Text: "hi"})
+	seq, err := Publish(context.Background(), b, "agent.user_input", "a1", textPayload{Text: "hi"})
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
@@ -70,10 +78,10 @@ func TestPerAgentOrdering(t *testing.T) {
 	b := New()
 	defer b.Close()
 	ch := make(chan Event[textPayload], 64)
-	subText(b, "agent.tick", ch)
+	subText(t, b, "agent.tick", ch)
 
 	for i := range 50 {
-		if _, err := Publish(b, context.Background(), "agent.tick", "a1", textPayload{Text: strconv.Itoa(i)}); err != nil {
+		if _, err := Publish(context.Background(), b, "agent.tick", "a1", textPayload{Text: strconv.Itoa(i)}); err != nil {
 			t.Fatalf("Publish %d: %v", i, err)
 		}
 	}
@@ -93,10 +101,10 @@ func TestTenantIsolation(t *testing.T) {
 	b1, b2 := m.Bus("t1"), m.Bus("t2")
 	ch1 := make(chan Event[textPayload], 4)
 	ch2 := make(chan Event[textPayload], 4)
-	subText(b1, "*", ch1)
-	subText(b2, "*", ch2)
+	subText(t, b1, "*", ch1)
+	subText(t, b2, "*", ch2)
 
-	if _, err := Publish(b1, context.Background(), "agent.user_input", "a1", textPayload{Text: "x"}); err != nil {
+	if _, err := Publish(context.Background(), b1, "agent.user_input", "a1", textPayload{Text: "x"}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 	e := recvEvent(t, ch1, time.Second)
@@ -112,15 +120,15 @@ func TestPatterns(t *testing.T) {
 	chStar := make(chan Event[textPayload], 8)
 	chAgent := make(chan Event[textPayload], 8)
 	chExact := make(chan Event[textPayload], 8)
-	subText(b, "*", chStar)
-	subText(b, "agent.*", chAgent)
-	subText(b, "tool.done", chExact)
+	subText(t, b, "*", chStar)
+	subText(t, b, "agent.*", chAgent)
+	subText(t, b, "tool.done", chExact)
 
 	ctx := context.Background()
-	if _, err := Publish(b, ctx, "agent.user_input", "a1", textPayload{Text: "u"}); err != nil {
+	if _, err := Publish(ctx, b, "agent.user_input", "a1", textPayload{Text: "u"}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
-	if _, err := Publish(b, ctx, "tool.done", "a1", textPayload{Text: "t"}); err != nil {
+	if _, err := Publish(ctx, b, "tool.done", "a1", textPayload{Text: "t"}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 
@@ -145,17 +153,21 @@ func TestDecodeMismatchIsolation(t *testing.T) {
 	defer b.Close()
 	got := make(chan Event[numPayload], 4)
 	bad := make(chan Event[strPayload], 4)
-	Subscribe[numPayload](b, "x.y", func(ctx context.Context, e Event[numPayload]) error {
+	if _, err := Subscribe[numPayload](context.Background(), b, "x.y", func(ctx context.Context, e Event[numPayload]) error {
 		got <- e
 		return nil
-	})
-	Subscribe[strPayload](b, "x.y", func(ctx context.Context, e Event[strPayload]) error {
+	}); err != nil {
+		t.Fatalf("Subscribe num: %v", err)
+	}
+	if _, err := Subscribe[strPayload](context.Background(), b, "x.y", func(ctx context.Context, e Event[strPayload]) error {
 		bad <- e
 		return nil
-	})
+	}); err != nil {
+		t.Fatalf("Subscribe str: %v", err)
+	}
 
 	ctx := context.Background()
-	if _, err := Publish(b, ctx, "x.y", "a1", numPayload{N: 42}); err != nil {
+	if _, err := Publish(ctx, b, "x.y", "a1", numPayload{N: 42}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 	if e := recvEvent(t, got, time.Second); e.Payload.N != 42 {
@@ -164,7 +176,7 @@ func TestDecodeMismatchIsolation(t *testing.T) {
 	assertSilent(t, bad, 200*time.Millisecond) // mismatched subscriber skipped
 
 	// Dispatch continues after the decode failure.
-	if _, err := Publish(b, ctx, "x.y", "a1", numPayload{N: 43}); err != nil {
+	if _, err := Publish(ctx, b, "x.y", "a1", numPayload{N: 43}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 	if e := recvEvent(t, got, time.Second); e.Payload.N != 43 {
@@ -175,18 +187,22 @@ func TestDecodeMismatchIsolation(t *testing.T) {
 func TestHandlerFaultIsolation(t *testing.T) {
 	b := New()
 	defer b.Close()
-	Subscribe[textPayload](b, "f.g", func(ctx context.Context, e Event[textPayload]) error {
+	if _, err := Subscribe[textPayload](context.Background(), b, "f.g", func(ctx context.Context, e Event[textPayload]) error {
 		panic("boom")
-	})
-	Subscribe[textPayload](b, "f.g", func(ctx context.Context, e Event[textPayload]) error {
+	}); err != nil {
+		t.Fatalf("Subscribe panic: %v", err)
+	}
+	if _, err := Subscribe[textPayload](context.Background(), b, "f.g", func(ctx context.Context, e Event[textPayload]) error {
 		return errors.New("handler failure")
-	})
+	}); err != nil {
+		t.Fatalf("Subscribe err: %v", err)
+	}
 	ch := make(chan Event[textPayload], 4)
-	subText(b, "f.g", ch)
+	subText(t, b, "f.g", ch)
 
 	ctx := context.Background()
 	for i, want := range []string{"one", "two"} {
-		if _, err := Publish(b, ctx, "f.g", "a1", textPayload{Text: want}); err != nil {
+		if _, err := Publish(ctx, b, "f.g", "a1", textPayload{Text: want}); err != nil {
 			t.Fatalf("Publish %d: %v", i, err)
 		}
 		if e := recvEvent(t, ch, time.Second); e.Payload.Text != want {
@@ -198,10 +214,10 @@ func TestHandlerFaultIsolation(t *testing.T) {
 func TestUnsubscribeAndClose(t *testing.T) {
 	b := New()
 	ch := make(chan Event[textPayload], 4)
-	un := subText(b, "u.i", ch)
+	un := subText(t, b, "u.i", ch)
 
 	ctx := context.Background()
-	if _, err := Publish(b, ctx, "u.i", "a1", textPayload{Text: "first"}); err != nil {
+	if _, err := Publish(ctx, b, "u.i", "a1", textPayload{Text: "first"}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 	if e := recvEvent(t, ch, time.Second); e.Payload.Text != "first" {
@@ -210,7 +226,7 @@ func TestUnsubscribeAndClose(t *testing.T) {
 
 	un()
 	un() // idempotent
-	if _, err := Publish(b, ctx, "u.i", "a1", textPayload{Text: "second"}); err != nil {
+	if _, err := Publish(ctx, b, "u.i", "a1", textPayload{Text: "second"}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 	assertSilent(t, ch, 200*time.Millisecond)
@@ -221,7 +237,65 @@ func TestUnsubscribeAndClose(t *testing.T) {
 	if err := b.Close(); err != nil { // idempotent
 		t.Fatalf("second Close: %v", err)
 	}
-	if _, err := Publish(b, ctx, "u.i", "a1", textPayload{}); !errors.Is(err, ErrClosed) {
+	if _, err := Publish(ctx, b, "u.i", "a1", textPayload{}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Publish after Close: err = %v, want ErrClosed", err)
+	}
+}
+
+func TestSubscribeClosedBusAndCanceledContext(t *testing.T) {
+	b := New()
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Subscribe[textPayload](canceledCtx, b, "x.y", func(context.Context, Event[textPayload]) error {
+		return nil
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Subscribe(canceled) err = %v, want context.Canceled", err)
+	}
+
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := Subscribe[textPayload](context.Background(), b, "x.y", func(context.Context, Event[textPayload]) error {
+		return nil
+	}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Subscribe(closed) err = %v, want ErrClosed", err)
+	}
+}
+
+func TestOnCloseUnregisterAndPostClose(t *testing.T) {
+	b := New()
+	var removedCalls, keptCalls, lateCalls atomic.Int32
+	unreg := b.OnClose(func() { removedCalls.Add(1) })
+	b.OnClose(func() { keptCalls.Add(1) })
+
+	unreg()
+	unreg() // idempotent
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if removedCalls.Load() != 0 {
+		t.Fatalf("unregistered OnClose fired %d times, want 0", removedCalls.Load())
+	}
+	if keptCalls.Load() != 1 {
+		t.Fatalf("kept OnClose fired %d times, want 1", keptCalls.Load())
+	}
+
+	lateUnreg := b.OnClose(func() { lateCalls.Add(1) })
+	lateUnreg()
+	if lateCalls.Load() != 1 {
+		t.Fatalf("post-Close OnClose fired %d times, want 1", lateCalls.Load())
+	}
+}
+
+func TestValidateTenantID(t *testing.T) {
+	for _, valid := range []string{"default", "tenant-1", "org.team_2"} {
+		if err := ValidateTenantID(valid); err != nil {
+			t.Errorf("ValidateTenantID(%q) = %v, want nil", valid, err)
+		}
+	}
+	for _, invalid := range []string{"", ".", "..", "a/b", "a\\b", "a..b", "bad\nid", "bad\x00id"} {
+		if err := ValidateTenantID(invalid); !errors.Is(err, ErrInvalidArgument) {
+			t.Errorf("ValidateTenantID(%q) = %v, want ErrInvalidArgument", invalid, err)
+		}
 	}
 }

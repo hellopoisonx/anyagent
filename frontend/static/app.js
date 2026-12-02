@@ -16,8 +16,7 @@
     activeVariant: 0,
     thread: { agentId: '', createdAt: '', messages: [] },
     loadSeq: 0,
-    runningAbort: null,
-    runningAgentId: '',
+    runs: new Map(),
     settingsOpen: false,
     adapters: [],
   };
@@ -54,7 +53,57 @@
     pluginsDialog: document.getElementById('plugins-dialog'),
     tenantLabel: document.getElementById('tenant-label'),
     formTenant: document.getElementById('form-tenant'),
+    authTokenBtn: document.getElementById('btn-auth-token'),
+    authTokenLabel: document.getElementById('auth-token-label'),
   };
+
+  const AUTH_TOKEN_STORAGE_KEY = 'anyagent.authToken';
+  const initialInspectorEmptyHTML = els.inspectorBody ? els.inspectorBody.innerHTML : '';
+
+  function readAuthToken() {
+    try {
+      const storage = window.localStorage;
+      return storage ? String(storage.getItem(AUTH_TOKEN_STORAGE_KEY) || '').trim() : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function writeAuthToken(token) {
+    const clean = String(token || '').trim();
+    try {
+      const storage = window.localStorage;
+      if (storage) {
+        if (clean) storage.setItem(AUTH_TOKEN_STORAGE_KEY, clean);
+        else storage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+      }
+    } catch {}
+    syncAuthTokenLabel();
+  }
+
+  function syncAuthTokenLabel() {
+    if (!els.authTokenLabel) return;
+    els.authTokenLabel.textContent = readAuthToken() ? 'Auth token ✓' : 'Auth token';
+  }
+
+  function authHeaders(extra) {
+    const headers = extra ? { ...extra } : {};
+    const tok = readAuthToken();
+    if (tok) headers.Authorization = `Bearer ${tok}`;
+    return headers;
+  }
+
+  function unauthorizedMessage() {
+    return readAuthToken()
+      ? 'Unauthorized — check Bearer token via Auth token'
+      : 'Unauthorized — click Auth token in the sidebar to set a Bearer token';
+  }
+
+  function apiFetch(url, opts = {}) {
+    const headers = authHeaders(opts.headers);
+    const nextOpts = Object.keys(headers).length ? { ...opts, headers } : opts;
+    return fetch(url, nextOpts);
+  }
 
   function avatarSVG(variant) {
     const idx = Math.abs(Number(variant) || 0) % AVATARS.length;
@@ -124,30 +173,39 @@
     els.chatHeaderMeta.title = state.activeWorkspace || state.activeMeta;
     els.composerInput.placeholder = `Message ${state.activeName}`;
     els.deleteBtn.classList.remove('hidden');
-    setStreaming(Boolean(state.runningAbort && state.runningAgentId === id));
+    const activeRun = state.runs.get(id);
+    setStreaming(Boolean(activeRun), activeRun ? activeRun.statusText : undefined);
 
-    if (state.thread.agentId !== id) {
-      state.thread = { agentId: id, createdAt: '', messages: [] };
+    if (activeRun) {
+      state.thread = activeRun.thread;
       renderThread();
+    } else {
+      if (state.thread.agentId !== id) {
+        state.thread = { agentId: id, createdAt: '', messages: [] };
+        renderThread();
+      }
+      loadThread(id);
     }
-    loadThread(id);
     refreshInspector();
   }
 
   async function loadThread(id) {
-    if (!id) return;
+    if (!id || state.runs.has(id)) return;
     const seq = ++state.loadSeq;
     try {
-      const resp = await fetch(`/api/agents/${encodeURIComponent(id)}/messages`);
-      if (seq !== state.loadSeq || state.activeId !== id) return;
+      const resp = await apiFetch(`/api/agents/${encodeURIComponent(id)}/messages`);
+      if (seq !== state.loadSeq || state.activeId !== id || state.runs.has(id)) return;
       if (!resp.ok) {
         if (resp.status === 404 && window.htmx) {
           window.htmx.trigger(document.body, 'agents-changed');
+          return;
         }
+        const msg = resp.status === 401 ? unauthorizedMessage() : `Failed to load messages (${resp.status})`;
+        showInlineError(els.messages, msg);
         return;
       }
       const data = await resp.json();
-      if (seq !== state.loadSeq || state.activeId !== id) return;
+      if (seq !== state.loadSeq || state.activeId !== id || state.runs.has(id)) return;
 
       const messages = (data.messages || []).map((m) => ({
         role: m.role,
@@ -168,11 +226,12 @@
         messages,
       };
       renderThread();
-      if (!state.runningAbort && data.running) {
+      if (!state.runs.has(id) && data.running) {
         setStreaming(false, 'Running');
       }
-    } catch {
-      // Leave current thread view untouched on transient network error.
+    } catch (err) {
+      const msg = err && err.message ? err.message : 'Network error loading messages';
+      showInlineError(els.messages, msg);
     }
   }
 
@@ -190,6 +249,16 @@
     if (className) el.className = className;
     if (text !== undefined) el.textContent = text;
     return el;
+  }
+
+  function showInlineError(container, text) {
+    if (!container) return;
+    const existing = container.querySelector('.inline-error-banner');
+    if (existing) {
+      existing.textContent = text;
+      return;
+    }
+    container.prepend(createTextEl('div', 'inline-error-banner msg-error', text));
   }
 
   function buildApprovalCard(ap) {
@@ -342,9 +411,10 @@
       openCreateDialog();
       return;
     }
-    if (state.runningAbort) return;
-
     const agentId = state.activeId;
+    if (state.runs.has(agentId)) return;
+
+    state.loadSeq++;
     if (state.thread.agentId !== agentId) {
       state.thread = { agentId, createdAt: formatDateStamp(), messages: [] };
     }
@@ -365,25 +435,30 @@
     renderThread();
 
     const abort = new AbortController();
-    state.runningAbort = abort;
-    state.runningAgentId = agentId;
-    setStreaming(true, 'Starting…');
+    const run = { abort, thread, statusText: 'Starting…' };
+    state.runs.set(agentId, run);
+    setStreaming(true, run.statusText);
 
     let hadError = false;
     const consumeBlock = (rawEvent) => {
+      const dataLines = [];
       for (const line of rawEvent.split('\n')) {
         if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (!payload) continue;
-        let ev;
-        try {
-          ev = JSON.parse(payload);
-        } catch {
-          continue;
-        }
-        if (ev.type === 'error') hadError = true;
-        applySSEEvent(agentId, assistantMsg, ev);
+        let value = line.slice(5);
+        if (value.startsWith(' ')) value = value.slice(1);
+        dataLines.push(value);
       }
+      if (!dataLines.length) return;
+      const payload = dataLines.join('\n').trim();
+      if (!payload) return;
+      let ev;
+      try {
+        ev = JSON.parse(payload);
+      } catch {
+        return;
+      }
+      if (ev.type === 'error') hadError = true;
+      applySSEEvent(agentId, assistantMsg, ev);
     };
 
     try {
@@ -392,15 +467,17 @@
         fetchOpts.headers = { 'Content-Type': 'application/json' };
         fetchOpts.body = JSON.stringify(body);
       }
-      const resp = await fetch(url, fetchOpts);
+      const resp = await apiFetch(url, fetchOpts);
 
       if (!resp.ok) {
         hadError = true;
-        let errText = `HTTP ${resp.status}`;
-        try {
-          const j = await resp.json();
-          if (j && j.error) errText = j.error;
-        } catch {}
+        let errText = resp.status === 401 ? unauthorizedMessage() : `HTTP ${resp.status}`;
+        if (resp.status !== 401) {
+          try {
+            const j = await resp.json();
+            if (j && j.error) errText = j.error;
+          } catch {}
+        }
         assistantMsg.streaming = false;
         assistantMsg.error = errText;
         if (state.activeId === agentId) renderThread();
@@ -435,8 +512,7 @@
       }
     } finally {
       assistantMsg.streaming = false;
-      state.runningAbort = null;
-      state.runningAgentId = '';
+      if (state.runs.get(agentId) === run) state.runs.delete(agentId);
       if (state.activeId === agentId) {
         setStreaming(false, 'Idle');
         renderThread();
@@ -463,6 +539,11 @@
 
   function applySSEEvent(agentId, msg, ev) {
     const isActive = state.activeId === agentId;
+    const run = state.runs.get(agentId);
+    const setRunStatus = (statusText) => {
+      if (run) run.statusText = statusText;
+      if (isActive) setStreaming(true, statusText);
+    };
     switch (ev.type) {
       case 'turn':
         if ((ev.turn || 1) > 1) {
@@ -472,7 +553,7 @@
           }
           if (msg.reasoning) msg._needReasoningSep = true;
         }
-        if (isActive) setStreaming(true, `Turn ${ev.turn || 1}`);
+        setRunStatus(`Turn ${ev.turn || 1}`);
         break;
       case 'reasoning':
         if (msg._needReasoningSep && ev.delta) {
@@ -491,7 +572,7 @@
           name: ev.name || 'tool',
           arguments: ev.arguments || '',
         });
-        if (isActive) setStreaming(true, `Running ${ev.name || 'tool'}`);
+        setRunStatus(`Running ${ev.name || 'tool'}`);
         break;
       case 'approval_required':
         msg.approvals.push({
@@ -501,10 +582,8 @@
           permission: ev.permission || '',
           settled: false,
         });
-        if (isActive) {
-          setStreaming(true, 'Awaiting approval');
-          refreshInspector();
-        }
+        setRunStatus('Awaiting approval');
+        if (isActive) refreshInspector();
         break;
       case 'approval_resolved': {
         const target = msg.approvals.find((a) => a.callID === ev.callID);
@@ -513,10 +592,8 @@
           target.approved = Boolean(ev.approved);
           target.remember = Boolean(ev.remember);
         }
-        if (isActive) {
-          setStreaming(true, 'Running');
-          refreshInspector();
-        }
+        setRunStatus('Running');
+        if (isActive) refreshInspector();
         break;
       }
       case 'tool_result': {
@@ -567,7 +644,7 @@
 
   async function loadAdapterCatalog() {
     try {
-      const resp = await fetch(`/api/capabilities?tenantID=${encodeURIComponent(currentTenant())}`);
+      const resp = await apiFetch(`/api/capabilities?tenantID=${encodeURIComponent(currentTenant())}`);
       if (!resp.ok) return;
       const caps = await resp.json();
       const adapters = caps.adapters || [];
@@ -665,6 +742,15 @@
     }
   });
 
+  if (els.authTokenBtn) {
+    els.authTokenBtn.addEventListener('click', () => {
+      const next = window.prompt('Bearer auth token (leave blank to clear):', '');
+      if (next === null) return;
+      writeAuthToken(next);
+      if (window.htmx) window.htmx.trigger(document.body, 'agents-changed');
+    });
+  }
+
   els.collapseBtn.addEventListener('click', () => {
     els.shell.classList.add('inspector-collapsed');
     els.expandBtn.classList.remove('hidden');
@@ -702,8 +788,9 @@
 
   els.composerForm.addEventListener('submit', (e) => {
     e.preventDefault();
-    if (state.runningAbort && state.runningAgentId === state.activeId) {
-      state.runningAbort.abort();
+    const activeRun = state.runs.get(state.activeId);
+    if (activeRun) {
+      activeRun.abort.abort();
       return;
     }
     const text = els.composerInput.value;
@@ -717,42 +804,33 @@
     sendPrompt(text);
   });
 
-  els.routineForm.addEventListener('submit', async (e) => {
+  els.routineForm.addEventListener('submit', (e) => {
     e.preventDefault();
     if (!state.activeId) return;
     els.routineError.classList.add('hidden');
     els.routineError.textContent = '';
 
     const fd = new FormData(els.routineForm);
-    const body = new URLSearchParams();
-    for (const [k, v] of fd.entries()) body.set(k, String(v));
+    const values = {};
+    for (const [k, v] of fd.entries()) values[k] = String(v);
 
-    try {
-      const resp = await fetch(`/ui/agents/${encodeURIComponent(state.activeId)}/routines`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body,
-      });
-      const html = await resp.text();
-      if (!resp.ok) {
-        els.routineError.textContent = html || `Failed (${resp.status})`;
-        els.routineError.classList.remove('hidden');
-        return;
-      }
-      const box = document.getElementById('routines-container');
-      if (box) {
-        box.outerHTML = html;
-        const nextBox = document.getElementById('routines-container');
-        if (nextBox && window.htmx) window.htmx.process(nextBox);
-      }
-      els.routineDialog.close();
-    } catch (err) {
-      els.routineError.textContent = String(err && err.message ? err.message : err);
-      els.routineError.classList.remove('hidden');
-    }
+    if (!window.htmx) return;
+    window.htmx.ajax('POST', `/ui/agents/${encodeURIComponent(state.activeId)}/routines`, {
+      target: '#routines-container',
+      swap: 'outerHTML',
+      source: els.routineForm,
+      values,
+    });
   });
 
   // htmx lifecycle hooks
+  document.body.addEventListener('htmx:configRequest', (e) => {
+    const tok = readAuthToken();
+    if (tok && e.detail && e.detail.headers) {
+      e.detail.headers.Authorization = `Bearer ${tok}`;
+    }
+  });
+
   document.body.addEventListener('htmx:afterSwap', (e) => {
     if (e.detail.target === els.agentList) {
       renderAvatars(els.agentList);
@@ -770,11 +848,32 @@
     }
   });
 
-  document.body.addEventListener('htmx:responseError', (e) => {
-    if (e.detail.elt === els.createForm) {
-      els.createError.textContent = e.detail.xhr.responseText || `Failed (${e.detail.xhr.status})`;
-      els.createError.classList.remove('hidden');
+  document.body.addEventListener('htmx:afterSwap', (e) => {
+    if (e.detail && e.detail.elt === els.routineForm && els.routineDialog && els.routineDialog.open) {
+      els.routineDialog.close();
     }
+  });
+
+  document.body.addEventListener('htmx:responseError', (e) => {
+    const status = e.detail && e.detail.xhr ? e.detail.xhr.status : 0;
+    const text = e.detail && e.detail.xhr ? e.detail.xhr.responseText : '';
+    const msg = status === 401 ? unauthorizedMessage() : (text || `Request failed (${status || 'network'})`);
+    if (e.detail.elt === els.createForm) {
+      els.createError.textContent = msg;
+      els.createError.classList.remove('hidden');
+      return;
+    }
+    if (e.detail.elt === els.routineForm) {
+      els.routineError.textContent = msg;
+      els.routineError.classList.remove('hidden');
+      return;
+    }
+    if (status === 401 && (e.detail.target === els.agentList || e.detail.elt === els.agentList)) {
+      els.agentList.innerHTML = '';
+      els.agentList.appendChild(createTextEl('div', 'list-empty', unauthorizedMessage()));
+      return;
+    }
+    showInlineError(e.detail.target || els.messages, msg);
   });
 
   document.body.addEventListener('agent-created', (e) => {
@@ -791,10 +890,16 @@
 
   document.body.addEventListener('agent-deleted', (e) => {
     const d = e.detail || {};
+    if (d.id) {
+      const run = state.runs.get(d.id);
+      if (run) run.abort.abort();
+    }
     if (d.id && d.id === state.activeId) {
       selectAgent('');
-      els.inspectorBody.innerHTML = `<div class="inspector-top"><div class="screen-card"><div class="screen-monitor-icon">🖥</div></div><div class="screen-caption">New Bot's screen</div></div><div class="inspector-bottom"><div id="routines-container" class="routines-empty"><p class="routines-desc">Routines are recurring tasks this Bot runs on a schedule.</p><button type="button" class="pill-btn" data-open-routine>Create Routine</button></div></div>`;
+      els.inspectorBody.innerHTML = initialInspectorEmptyHTML;
     }
     if (window.htmx) window.htmx.trigger(document.body, 'agents-changed');
   });
+
+  syncAuthTokenLabel();
 })();

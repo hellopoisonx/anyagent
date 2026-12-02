@@ -124,25 +124,6 @@ func TestDynamic_ReminderByteFormat(t *testing.T) {
 	}
 }
 
-func TestDynamic_TruncateStub(t *testing.T) {
-	got, err := Dynamic("truncate_stub", map[string]any{
-		"Total":   9000,
-		"Limit":   8192,
-		"Preview": 400,
-		"Head":    "head-bytes",
-		"Tool":    "expand_tool_result",
-		"CallID":  "call_42",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Migrated verbatim from the former truncateStub Sprintf semantics.
-	want := "[tool_result truncated: 9000 bytes exceed the 8192-byte view limit. First 400 bytes:\nhead-bytes\n… call expand_tool_result with call_id \"call_42\" to read the full output in pages.]"
-	if got != want {
-		t.Errorf("stub format drifted:\n got %q\nwant %q", got, want)
-	}
-}
-
 func TestDynamic_StatusReminder(t *testing.T) {
 	got, err := Dynamic("status_reminder", map[string]any{
 		"CurrentStructuredTime":   "2026-10-12T10:00:00Z",
@@ -181,7 +162,7 @@ func TestRender_AuditLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := buf.String()
-	for _, want := range []string{"prompts.render", `"sha256"`, "prompts.render.body"} {
+	for _, want := range []string{"prompts: render", `"sha256"`, "prompts: render body"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("audit log missing %q:\n%s", want, out)
 		}

@@ -98,6 +98,9 @@ var (
 // configuration, a schema that rejects the AsyncParam injection or fails to
 // compile, or an invalid permission tier is a programming error and panics.
 func Register(t Tool) {
+	if t == nil {
+		panic("tools: Register: nil tool")
+	}
 	def := t.Definition()
 	if def.Name == "" {
 		panic("tools: Register: empty tool name")
@@ -141,38 +144,32 @@ func Register(t Tool) {
 	registryMu.Unlock()
 }
 
-// Lookup returns the preinstalled tool registered under name.
-func Lookup(name string) (Tool, bool) {
-	return LookupForTenant("", name)
-}
-
 // LookupForTenant returns the tool visible to tenantID under name, preferring
 // a tenant-owned registration over a preinstalled one.
 func LookupForTenant(tenantID, name string) (Tool, bool) {
 	e, ok := lookupEntry(tenantID, name)
-	return e.tool, ok
-}
-
-// DefinitionOf returns the effective Definition of the preinstalled tool under name.
-func DefinitionOf(name string) (Definition, bool) {
-	return DefinitionForTenant("", name)
+	if !ok || !e.def.Enabled {
+		return nil, false
+	}
+	return e.tool, true
 }
 
 // DefinitionForTenant returns the effective Definition visible to tenantID under name.
 func DefinitionForTenant(tenantID, name string) (Definition, bool) {
 	e, ok := lookupEntry(tenantID, name)
-	return e.def, ok
-}
-
-// PermissionOf returns the Permission tier of the preinstalled tool under name.
-func PermissionOf(name string) (Permission, bool) {
-	return PermissionForTenant("", name)
+	if !ok || !e.def.Enabled {
+		return Definition{}, false
+	}
+	return e.def, true
 }
 
 // PermissionForTenant returns the Permission tier of the tool visible to tenantID under name.
 func PermissionForTenant(tenantID, name string) (Permission, bool) {
 	e, ok := lookupEntry(tenantID, name)
-	return e.perm, ok
+	if !ok || !e.def.Enabled {
+		return "", false
+	}
+	return e.perm, true
 }
 
 // lookupEntry returns the registry entry visible to tenantID under name.
@@ -217,11 +214,6 @@ func visibleEntries(tenantID string) []entry {
 	return out
 }
 
-// Names returns the sorted names of every enabled preinstalled tool.
-func Names() []string {
-	return NamesForTenant("")
-}
-
 // NamesForTenant returns the sorted names of every enabled tool visible to tenantID.
 func NamesForTenant(tenantID string) []string {
 	entries := visibleEntries(tenantID)
@@ -230,12 +222,6 @@ func NamesForTenant(tenantID string) []string {
 		names[i] = e.def.Name
 	}
 	return names
-}
-
-// Definitions returns the model-facing declarations of every enabled
-// preinstalled tool — AsyncParam injected — sorted by name.
-func Definitions() []ai.Tool {
-	return DefinitionsForTenant("")
 }
 
 // DefinitionsForTenant returns the model-facing declarations of every enabled
@@ -251,14 +237,41 @@ func DefinitionsForTenant(tenantID string) []ai.Tool {
 	return defs
 }
 
+// RegisteredTool pairs a visible tool's effective Definition with its resolved Permission.
+type RegisteredTool struct {
+	Definition Definition
+	Permission Permission
+}
+
+// RegisteredForTenant returns every enabled tool visible to tenantID sorted by
+// name, acquiring the registry lock once.
+func RegisteredForTenant(tenantID string) []RegisteredTool {
+	entries := visibleEntries(tenantID)
+	out := make([]RegisteredTool, len(entries))
+	for i, e := range entries {
+		out[i] = RegisteredTool{Definition: e.def, Permission: e.perm}
+	}
+	return out
+}
+
 // injectAsyncParam returns a copy of params whose properties carry the
 // reserved AsyncParam boolean. The tool's own maps are never mutated.
 func injectAsyncParam(params map[string]any) (map[string]any, error) {
-	props, _ := params["properties"].(map[string]any)
+	var props map[string]any
+	if rawProps, hasProps := params["properties"]; hasProps {
+		var ok bool
+		props, ok = rawProps.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("parameter schema %q must be an object, got %T", "properties", rawProps)
+		}
+	}
 	if _, reserved := props[AsyncParam]; reserved {
 		return nil, fmt.Errorf("parameter %q is reserved", AsyncParam)
 	}
 	out := maps.Clone(params)
+	if out == nil {
+		out = map[string]any{"type": "object"}
+	}
 	newProps := maps.Clone(props)
 	if newProps == nil {
 		newProps = map[string]any{}

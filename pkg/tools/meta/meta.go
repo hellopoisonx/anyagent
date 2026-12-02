@@ -47,6 +47,10 @@ func num(desc string) map[string]any {
 	return map[string]any{"type": "number", "description": desc}
 }
 
+func integer(desc string) map[string]any {
+	return map[string]any{"type": "integer", "description": desc}
+}
+
 func boolean(desc string) map[string]any {
 	return map[string]any{"type": "boolean", "description": desc}
 }

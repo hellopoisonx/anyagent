@@ -3,4 +3,4 @@
 # cycle over HTTP. Exits non-zero on any failure.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-exec go run ./scripts/smoke.go "$@"
+exec go run ./scripts/smoke "$@"

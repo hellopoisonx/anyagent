@@ -6,7 +6,6 @@ import (
 
 	"anyagent/pkg/ai"
 	"anyagent/pkg/resource"
-	"anyagent/pkg/resource/builtin"
 	"anyagent/pkg/tools"
 )
 
@@ -54,7 +53,7 @@ func (editTool) Execute(ctx context.Context, args string) (string, error) {
 	if a.Old == "" {
 		return "", fmt.Errorf("edit: old must not be empty")
 	}
-	link, err := resource.Normalize(a.Path, builtin.TypeFile)
+	link, err := resource.Normalize(a.Path, resource.TypeFile)
 	if err != nil {
 		return "", fmt.Errorf("edit %s: %w", a.Path, err)
 	}

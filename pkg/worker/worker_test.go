@@ -2,167 +2,257 @@ package worker
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+
 	_ "anyagent/pkg/ai/adapter/openai"
 	"anyagent/pkg/bus"
+	_ "anyagent/pkg/resource/builtin"
 	_ "anyagent/pkg/tools/meta"
+	"anyagent/pkg/webproto"
+	"anyagent/pkg/webproto/rpc"
 )
 
-func TestWorkerHTTPServerPinnedTenantAndLifecycle(t *testing.T) {
-	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		msg, _ := json.Marshal([]map[string]any{{
-			"type": "message", "id": "m1", "role": "assistant", "status": "completed",
-			"content": []map[string]any{{"type": "output_text", "text": "sandbox ok", "annotations": []any{}}},
-		}})
-		resp, _ := json.Marshal(map[string]any{
-			"type": "response.completed",
-			"response": map[string]any{
-				"id": "r1", "object": "response", "created_at": 1,
-				"status": "completed", "model": "m", "output": json.RawMessage(msg),
-			},
-		})
-		_, _ = w.Write([]byte("data: " + string(resp) + "\n\n"))
-	}))
-	defer provider.Close()
-
-	ln, err := bus.Listen("127.0.0.1:0")
+func attachTenantT(t *testing.T, tenantID string, b *bus.Bus, opts ...Option) *Service {
+	t.Helper()
+	svc, err := AttachTenant(tenantID, b, opts...)
 	if err != nil {
-		t.Fatalf("Listen: %v", err)
+		t.Fatalf("AttachTenant(%q): %v", tenantID, err)
 	}
-	srv, mgr := NewHTTPServer(ln.Addr().String(), "tenant-alpha")
-	defer mgr.Close()
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			t.Errorf("Serve: %v", err)
-		}
-	}()
-	defer srv.Close()
+	t.Cleanup(func() { _ = svc.Close() })
+	return svc
+}
 
-	target := "http://" + ln.Addr().String()
-	healthResp, err := http.Get(target + "/healthz")
-	if err != nil || healthResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /healthz = %v, %v", healthResp, err)
-	}
-	healthResp.Body.Close()
+func TestWorkerTenantMismatchRejected(t *testing.T) {
+	b := bus.New()
+	defer b.Close()
+	attachTenantT(t, "tenant-a", b)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	// Cross-tenant spoofing against pinned worker must fail.
-	if _, err := bus.DialTenant(ctx, target, "tenant-beta"); err == nil {
-		t.Fatal("DialTenant(tenant-beta) succeeded on tenant-alpha worker, want error")
-	}
-
-	clientBus, err := bus.DialTenant(ctx, target, "tenant-alpha")
-	if err != nil {
-		t.Fatalf("DialTenant(tenant-alpha): %v", err)
-	}
-	defer clientBus.Close()
-
-	status, created, errMsg, err := bus.Call[bus.SessionCreateRequest, bus.SessionSummary](ctx, clientBus, bus.EventSessionCreate, bus.SessionCreateRequest{
-		TenantID: "tenant-alpha",
+	_, err := rpc.Call[webproto.SessionCreateRequest, webproto.SessionSummary](ctx, b, rpc.EventSessionCreate, webproto.SessionCreateRequest{
+		TenantID: "tenant-b",
 		Adapter:  "openai",
 		Model:    "m",
 		APIKey:   "k",
-		BaseURL:  provider.URL,
 	})
-	if err != nil || status != http.StatusCreated {
-		t.Fatalf("create = (%d, %q, %v)", status, errMsg, err)
+	var se *rpc.StatusError
+	if !errors.As(err, &se) || se.Status != http.StatusForbidden {
+		t.Fatalf("cross-tenant create err = %#v, want 403", err)
 	}
 
-	frames := make(chan bus.RunFrame, 16)
-	runID := bus.NewTraceID()
-	unsub := bus.Subscribe[bus.RunFrame](clientBus, string(bus.EventRunFrame), func(_ context.Context, e bus.Event[bus.RunFrame]) error {
-		if e.TraceID == runID {
-			frames <- e.Payload
+	_, err = rpc.Call[webproto.CapabilitiesRequest, webproto.CapabilitiesReply](ctx, b, rpc.EventCapabilities, webproto.CapabilitiesRequest{
+		TenantID: "tenant-b",
+	})
+	se = nil
+	if !errors.As(err, &se) || se.Status != http.StatusForbidden {
+		t.Fatalf("cross-tenant capabilities err = %#v, want 403", err)
+	}
+}
+
+func TestWorkerMetricsBindPerInstance(t *testing.T) {
+	prev := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(prev) })
+
+	collectNames := func(r *sdkmetric.ManualReader) map[string]bool {
+		var rm metricdata.ResourceMetrics
+		if err := r.Collect(context.Background(), &rm); err != nil {
+			t.Fatalf("Collect: %v", err)
 		}
-		return nil
-	})
-	defer unsub()
-
-	status, _, errMsg, err = bus.CallWithTrace[bus.RunStartRequest, bus.RunStartReply](ctx, clientBus, runID, bus.EventRunStart, bus.RunStartRequest{
-		ID:    created.ID,
-		Input: "hello",
-	})
-	if err != nil || status != http.StatusOK {
-		t.Fatalf("run start = (%d, %q, %v)", status, errMsg, err)
+		names := map[string]bool{}
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				names[m.Name] = true
+			}
+		}
+		return names
 	}
 
-	var sawDone bool
-	for !sawDone {
-		select {
-		case f := <-frames:
-			if len(f.Data) > 0 {
-				var ev map[string]any
-				_ = json.Unmarshal(f.Data, &ev)
-				if ev["type"] == "done" && ev["output"] == "sandbox ok" {
-					sawDone = true
-				}
+	for _, tenantID := range []string{"tenant-m1", "tenant-m2"} {
+		reader := sdkmetric.NewManualReader()
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+		otel.SetMeterProvider(mp)
+		t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+
+		b := bus.New()
+		svc, err := AttachTenant(tenantID, b)
+		if err != nil {
+			_ = b.Close()
+			t.Fatalf("%s AttachTenant: %v", tenantID, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if _, err := rpc.Call[webproto.SessionListRequest, []webproto.SessionSummary](ctx, b, rpc.EventSessionList, webproto.SessionListRequest{}); err != nil {
+			cancel()
+			_ = svc.Close()
+			_ = b.Close()
+			t.Fatalf("%s list: %v", tenantID, err)
+		}
+		cancel()
+		_ = svc.Close()
+		_ = b.Close()
+
+		names := collectNames(reader)
+		for _, want := range []string{"anyagent.worker.requests", "anyagent.worker.request.duration"} {
+			if !names[want] {
+				t.Fatalf("%s missing metric %q in bound provider (got %v)", tenantID, want, names)
 			}
-			if f.EOF {
-				if !sawDone {
-					t.Fatal("EOF before done event")
-				}
-			}
-		case <-ctx.Done():
-			t.Fatal("timed out waiting for worker stream")
 		}
 	}
 }
 
-func TestWorkerHTTPServerWarmPoolFirstTenantLatch(t *testing.T) {
-	ln, err := bus.Listen("127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
+func TestAttachTenantClosedBusReturnsError(t *testing.T) {
+	b := bus.New()
+	_ = b.Close()
+
+	svc, err := AttachTenant("t-closed", b)
+	if !errors.Is(err, bus.ErrClosed) || svc != nil {
+		t.Fatalf("AttachTenant(closed) = (%v, %v), want (nil, bus.ErrClosed)", svc, err)
 	}
-	srv, mgr := NewHTTPServer(ln.Addr().String(), "")
+}
+
+func TestAttachManagerClosesTenantOnCloseTenantAndManagerClose(t *testing.T) {
+	mgr := bus.NewManager()
 	defer mgr.Close()
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			t.Errorf("Serve: %v", err)
-		}
-	}()
-	defer srv.Close()
 
-	target := "http://" + ln.Addr().String()
+	wm := AttachManager(mgr)
+	defer wm.Close()
 
-	// Pre-warmed pod must report /healthz ok before any tenant claims it.
-	healthResp, err := http.Get(target + "/healthz")
-	if err != nil || healthResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /healthz (unbound) = %v, %v", healthResp, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	b1 := mgr.Bus("t-one")
+	b2 := mgr.Bus("t-two")
+
+	if _, err := rpc.Call[webproto.SessionCreateRequest, webproto.SessionSummary](ctx, b1, rpc.EventSessionCreate, webproto.SessionCreateRequest{
+		Adapter: "openai", Model: "m", APIKey: "k",
+	}); err != nil {
+		t.Fatalf("create on t-one: %v", err)
 	}
-	healthResp.Body.Close()
+	if _, err := rpc.Call[webproto.SessionCreateRequest, webproto.SessionSummary](ctx, b2, rpc.EventSessionCreate, webproto.SessionCreateRequest{
+		Adapter: "openai", Model: "m", APIKey: "k",
+	}); err != nil {
+		t.Fatalf("create on t-two: %v", err)
+	}
 
+	wm.mu.Lock()
+	svc1 := wm.services["t-one"]
+	svc2 := wm.services["t-two"]
+	wm.mu.Unlock()
+	if svc1 == nil || svc2 == nil {
+		t.Fatalf("expected tracked services for t-one and t-two, got %v / %v", svc1, svc2)
+	}
+
+	// Closing tenant one via bus.Manager must tear down svc1 cleanly via OnCloseTenant.
+	mgr.CloseTenant("t-one")
+	if !svc1.isClosed() {
+		t.Fatal("svc1 not closed after mgr.CloseTenant")
+	}
+	if len(svc1.sessionSnapshot()) != 0 {
+		t.Fatalf("svc1 sessions leaked after CloseTenant: %d", len(svc1.sessionSnapshot()))
+	}
+	if svc2.isClosed() {
+		t.Fatal("svc2 closed prematurely when closing t-one")
+	}
+
+	// Closing the worker Manager closes all remaining tracked services.
+	if err := wm.Close(); err != nil {
+		t.Fatalf("wm.Close: %v", err)
+	}
+	if !svc2.isClosed() {
+		t.Fatal("svc2 not closed after wm.Close")
+	}
+	if _, err := wm.AttachTenant("t-late", bus.New()); !errors.Is(err, bus.ErrClosed) {
+		t.Fatalf("AttachTenant after wm.Close = %v, want ErrClosed", err)
+	}
+}
+
+func TestSessionCreateAfterAndConcurrentClose(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// First claiming tenant latches the worker.
-	clientBus, err := bus.DialTenant(ctx, target, "tenant-warm-a")
+	// Direct post-Close invocation must reject with 503 / ErrClosed and leak no sessions.
+	b := bus.New()
+	defer b.Close()
+	svc, err := AttachTenant("t-post-close", b)
 	if err != nil {
-		t.Fatalf("DialTenant(tenant-warm-a): %v", err)
+		t.Fatalf("AttachTenant: %v", err)
 	}
-	defer clientBus.Close()
-
-	// Subsequent cross-tenant access must be denied.
-	if _, err := bus.DialTenant(ctx, target, "tenant-warm-b"); err == nil {
-		t.Fatal("DialTenant(tenant-warm-b) succeeded on warm worker latched to tenant-warm-a")
-	}
-
-	// Latched worker serves session creation for the claiming tenant.
-	status, created, errMsg, err := bus.Call[bus.SessionCreateRequest, bus.SessionSummary](ctx, clientBus, bus.EventSessionCreate, bus.SessionCreateRequest{
-		TenantID: "tenant-warm-a",
-		Adapter:  "openai",
-		Model:    "m",
-		APIKey:   "k",
+	replies := make(chan rpc.ReplyEnvelope, 2)
+	corrID := bus.NewCorrelationID()
+	unsub, err := bus.Subscribe[rpc.ReplyEnvelope](ctx, b, string(rpc.EventReply), func(_ context.Context, e bus.Event[rpc.ReplyEnvelope]) error {
+		if e.CorrelationID == corrID {
+			replies <- e.Payload
+		}
+		return nil
 	})
-	if err != nil || status != http.StatusCreated || created.TenantID != "tenant-warm-a" {
-		t.Fatalf("create = (%d, %+v, %q, %v)", status, created, errMsg, err)
+	if err != nil {
+		t.Fatalf("subscribe reply: %v", err)
+	}
+	defer unsub()
+
+	if err := svc.Close(); err != nil {
+		t.Fatalf("svc.Close: %v", err)
+	}
+	if err := svc.onSessionCreate(ctx, bus.Event[webproto.SessionCreateRequest]{
+		CorrelationID: corrID,
+		Payload: webproto.SessionCreateRequest{
+			Adapter: "openai", Model: "m", APIKey: "k",
+		},
+	}); err != nil {
+		t.Fatalf("onSessionCreate reply publish err: %v", err)
+	}
+	select {
+	case env := <-replies:
+		if env.Status != http.StatusServiceUnavailable || !strings.Contains(env.Error, bus.ErrClosed.Error()) {
+			t.Fatalf("post-close create reply = %+v, want 503 with %q", env, bus.ErrClosed.Error())
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for post-close create reply")
+	}
+	if got := len(svc.sessionSnapshot()); got != 0 {
+		t.Fatalf("leaked %d sessions after Close", got)
+	}
+
+	// Concurrent create racing Service.Close must never leave sessions behind.
+	for range 15 {
+		rb := bus.New()
+		rsvc, err := AttachTenant("t-race-close", rb)
+		if err != nil {
+			_ = rb.Close()
+			t.Fatalf("AttachTenant: %v", err)
+		}
+		raceCtx, raceCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		var wg sync.WaitGroup
+		for range 3 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _ = rpc.Call[webproto.SessionCreateRequest, webproto.SessionSummary](raceCtx, rb, rpc.EventSessionCreate, webproto.SessionCreateRequest{
+					Adapter: "openai", Model: "m", APIKey: "k",
+				})
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = rsvc.Close()
+		}()
+		wg.Wait()
+		raceCancel()
+		_ = rsvc.Close()
+		if got := len(rsvc.sessionSnapshot()); got != 0 {
+			_ = rb.Close()
+			t.Fatalf("leaked %d sessions after concurrent create+close", got)
+		}
+		_ = rb.Close()
 	}
 }

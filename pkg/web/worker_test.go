@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -13,13 +14,12 @@ import (
 	"anyagent/pkg/worker"
 )
 
-func init() {
-	// Attach an in-process worker on test Managers that don't configure
-	// explicit hooks so existing server_test.go and approval_test.go suites
-	// exercise the full HTTP -> bus -> worker pipeline untouched.
-	bus.SetDefaultTenantHook(func(tenantID string, b *bus.Bus) {
-		worker.AttachTenant(tenantID, b)
-	})
+func newWorkerBuses(t *testing.T) *bus.Manager {
+	t.Helper()
+	buses := bus.NewManager()
+	worker.AttachManager(buses)
+	t.Cleanup(func() { _ = buses.Close() })
+	return buses
 }
 
 func TestWebDecoupledOverRemoteGRPCBus(t *testing.T) {
@@ -47,14 +47,13 @@ func TestWebDecoupledOverRemoteGRPCBus(t *testing.T) {
 	defer grpcSrv.Close()
 
 	// Frontend web server dials remote gRPC bus with local fallback disabled.
-	webBuses, err := bus.DialRemoteManager(ln.Addr().String())
+	webBuses, err := bus.DialRemoteManager(context.Background(), ln.Addr().String())
 	if err != nil {
 		t.Fatalf("DialRemoteManager: %v", err)
 	}
 	defer webBuses.Close()
-	webBuses.OnTenant(nil)
 
-	httpSrv := httptest.NewServer(New(webBuses).Routes())
+	httpSrv := httptest.NewServer(New(webBuses, WithInsecureNoAuth()).Routes())
 	defer httpSrv.Close()
 	client := &http.Client{Timeout: 10 * time.Second}
 
