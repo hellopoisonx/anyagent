@@ -6,33 +6,68 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"connectrpc.com/connect"
+	"go.uber.org/zap"
 
+	"anyagent/pkg/authutil"
 	"anyagent/pkg/bus/buspb"
 	"anyagent/pkg/bus/buspb/buspbconnect"
+	"anyagent/pkg/logs"
+	"anyagent/pkg/telemetry"
 )
 
 // HeaderTenantID is the optional HTTP/gRPC metadata header carrying tenant ID.
 const HeaderTenantID = "X-Anyagent-Tenant"
+
+const (
+	headerBusError = "X-Anyagent-Bus-Error"
+	busErrorClosed = "closed"
+)
 
 // TenantAuthorizer validates or overrides the tenant ID for an incoming RPC.
 // Returning a non-nil error aborts the RPC (typically with CodePermissionDenied
 // or CodeUnauthenticated).
 type TenantAuthorizer func(ctx context.Context, header http.Header, requestedTenant string) (string, error)
 
-// ServerOption configures a gRPC Bus Server.
 type ServerOption func(*Server)
 
-// WithTenantAuthorizer installs a custom tenant isolation policy on Server.
 func WithTenantAuthorizer(fn TenantAuthorizer) ServerOption {
 	return func(s *Server) {
-		s.auth = fn
+		if fn != nil {
+			s.auths = append(s.auths, fn)
+		}
+	}
+}
+
+// WithServerAuthToken enforces "Authorization: Bearer <token>" on all bus RPCs.
+// An empty/whitespace token leaves bearer authentication disabled.
+func WithServerAuthToken(token string) ServerOption {
+	trimmed := strings.TrimSpace(token)
+	return func(s *Server) {
+		s.authToken = trimmed
+	}
+}
+
+// WithDisableCloseTenant rejects remote CloseTenant RPCs with ErrPermissionDenied.
+func WithDisableCloseTenant() ServerOption {
+	return func(s *Server) {
+		s.disableCloseTenant = true
+	}
+}
+
+// WithRequireTenantHeader requires a non-empty X-Anyagent-Tenant header on all
+// RPCs and rejects missing or mismatched headers with ErrPermissionDenied.
+func WithRequireTenantHeader() ServerOption {
+	return func(s *Server) {
+		s.requireTenantHeader = true
 	}
 }
 
@@ -57,15 +92,52 @@ func WithPinnedTenant(tenantID string) ServerOption {
 	})
 }
 
-// Server exposes a multi-tenant Manager over Connect-Go (gRPC protocol).
-type Server struct {
-	mgr  *Manager
-	auth TenantAuthorizer
+// WithLatchingTenant permanently latches the Server to the first tenant that
+// makes an RPC, rejecting any subsequent cross-tenant RPC with PermissionDenied.
+// When onClaim is non-nil, it is called once after the tenant latches.
+func WithLatchingTenant(onClaim func(tenantID string)) ServerOption {
+	var (
+		mu          sync.Mutex
+		boundTenant string
+	)
+	return WithTenantAuthorizer(func(_ context.Context, header http.Header, requested string) (string, error) {
+		tid, err := resolveHeaderTenant(header, requested, false)
+		if err != nil {
+			return "", err
+		}
+		mu.Lock()
+		if boundTenant == "" {
+			boundTenant = tid
+			mu.Unlock()
+			if onClaim != nil {
+				onClaim(tid)
+			}
+			return tid, nil
+		}
+		bound := boundTenant
+		mu.Unlock()
+		if tid != bound {
+			return "", connect.NewError(connect.CodePermissionDenied,
+				fmt.Errorf("bus: tenant %q forbidden on warm worker bound to %q", tid, bound))
+		}
+		return tid, nil
+	})
 }
 
-var _ buspbconnect.BusServiceHandler = (*Server)(nil)
+type Server struct {
+	mgr                 *Manager
+	auths               []TenantAuthorizer
+	authToken           string
+	disableCloseTenant  bool
+	requireTenantHeader bool
+}
 
-// NewServer creates a BusService server backed by mgr.
+type rpcHandler struct {
+	s *Server
+}
+
+var _ buspbconnect.BusServiceHandler = (*rpcHandler)(nil)
+
 func NewServer(mgr *Manager, opts ...ServerOption) *Server {
 	if mgr == nil {
 		panic("bus: NewServer: nil Manager")
@@ -79,26 +151,40 @@ func NewServer(mgr *Manager, opts ...ServerOption) *Server {
 	return s
 }
 
-// Handler returns the Connect/gRPC mount path and http.Handler for BusService.
-func (s *Server) Handler(opts ...connect.HandlerOption) (string, http.Handler) {
-	return buspbconnect.NewBusServiceHandler(s, opts...)
+// NewHTTPHandler builds an http.Handler serving the BusService gRPC/Connect API.
+func NewHTTPHandler(mgr *Manager, opts ...ServerOption) http.Handler {
+	mux := http.NewServeMux()
+	path, h := NewServer(mgr, opts...).Handler()
+	mux.Handle(path, h)
+	return mux
 }
 
-// HTTPServer builds an HTTP/2 (h2c + HTTP/1.1) server serving BusService for
-// plaintext or TLS gRPC clients over TCP or Unix domain sockets.
-func (s *Server) HTTPServer(addr string, opts ...connect.HandlerOption) *http.Server {
-	mux := http.NewServeMux()
-	path, h := s.Handler(opts...)
-	mux.Handle(path, h)
+func (s *Server) Handler() (string, http.Handler) {
+	return buspbconnect.NewBusServiceHandler(&rpcHandler{s: s})
+}
 
+// NewH2CServer builds an HTTP/1.1 + HTTP/2 (h2c) server for plaintext
+// Connect/gRPC services over TCP or Unix domain sockets.
+func NewH2CServer(addr string, handler http.Handler) *http.Server {
 	var p http.Protocols
 	p.SetHTTP1(true)
 	p.SetUnencryptedHTTP2(true)
 	return &http.Server{
-		Addr:      addr,
-		Handler:   mux,
-		Protocols: &p,
+		Addr:              addr,
+		Handler:           handler,
+		Protocols:         &p,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
+}
+
+// HTTPServer builds an HTTP/2 (h2c + HTTP/1.1) server serving BusService for
+// plaintext or TLS gRPC clients over TCP or Unix domain sockets.
+func (s *Server) HTTPServer(addr string) *http.Server {
+	mux := http.NewServeMux()
+	path, h := s.Handler()
+	mux.Handle(path, h)
+	return NewH2CServer(addr, mux)
 }
 
 // Listen opens a TCP listener or Unix domain socket ("unix:///path/to/bus.sock"
@@ -131,22 +217,74 @@ func parseUnixAddr(addr string) (string, bool) {
 	return "", false
 }
 
-func (s *Server) resolveTenant(ctx context.Context, header http.Header, requested string) (string, error) {
-	if s.auth != nil {
-		tid, err := s.auth(ctx, header, requested)
-		if err != nil {
-			var cerr *connect.Error
-			if errors.As(err, &cerr) {
-				return "", err
-			}
-			return "", connect.NewError(connect.CodePermissionDenied, err)
-		}
-		if tid == "" {
-			return "", connect.NewError(connect.CodeInvalidArgument, errors.New("bus: empty resolved tenant_id"))
-		}
-		return tid, nil
+func (s *Server) checkAuthToken(header http.Header) error {
+	if s.authToken == "" {
+		return nil
 	}
-	hdr := header.Get(HeaderTenantID)
+	got, err := authutil.ParseBearer(header.Get("Authorization"))
+	if err != nil || !authutil.ConstantTimeEqual(got, s.authToken) {
+		logs.Warn("bus: auth token rejected",
+			zap.String("tenant_header", strings.TrimSpace(header.Get(HeaderTenantID))),
+			zap.Bool("header_present", header.Get("Authorization") != ""))
+		return connect.NewError(connect.CodeUnauthenticated, ErrUnauthenticated)
+	}
+	return nil
+}
+
+func (s *Server) resolveTenant(ctx context.Context, header http.Header, requested string) (string, error) {
+	if err := s.checkAuthToken(header); err != nil {
+		return "", err
+	}
+	if s.requireTenantHeader {
+		var err error
+		requested, err = resolveHeaderTenant(header, requested, true)
+		if err != nil {
+			logs.Warn("bus: tenant header rejected", zap.String("requested", requested), zap.Error(err))
+			return "", err
+		}
+	}
+	if len(s.auths) > 0 {
+		cur := requested
+		for _, auth := range s.auths {
+			tid, err := auth(ctx, header, cur)
+			if err != nil {
+				logs.Warn("bus: tenant authorizer rejected",
+					zap.String("requested", cur),
+					zap.String("tenant_header", strings.TrimSpace(header.Get(HeaderTenantID))),
+					zap.Error(err))
+				var cerr *connect.Error
+				if errors.As(err, &cerr) {
+					return "", err
+				}
+				switch {
+				case errors.Is(err, ErrUnauthenticated):
+					return "", connect.NewError(connect.CodeUnauthenticated, err)
+				case errors.Is(err, ErrInvalidArgument):
+					return "", connect.NewError(connect.CodeInvalidArgument, err)
+				default:
+					return "", connect.NewError(connect.CodePermissionDenied, err)
+				}
+			}
+			if err := ValidateTenantID(tid); err != nil {
+				return "", connect.NewError(connect.CodeInvalidArgument, err)
+			}
+			cur = tid
+		}
+		return cur, nil
+	}
+	tid, err := resolveHeaderTenant(header, requested, false)
+	if err != nil {
+		logs.Warn("bus: tenant resolution rejected", zap.String("requested", requested), zap.Error(err))
+		return "", err
+	}
+	return tid, nil
+}
+
+func resolveHeaderTenant(header http.Header, requested string, requireHeader bool) (string, error) {
+	hdr := strings.TrimSpace(header.Get(HeaderTenantID))
+	if requireHeader && hdr == "" {
+		return "", connect.NewError(connect.CodePermissionDenied, errors.New("bus: X-Anyagent-Tenant header is required"))
+	}
 	if hdr != "" && requested != "" && hdr != requested {
 		return "", connect.NewError(connect.CodePermissionDenied,
 			fmt.Errorf("bus: mismatched tenant header %q vs request %q", hdr, requested))
@@ -154,14 +292,29 @@ func (s *Server) resolveTenant(ctx context.Context, header http.Header, requeste
 	if requested == "" {
 		requested = hdr
 	}
-	if requested == "" {
-		return "", connect.NewError(connect.CodeInvalidArgument, errors.New("bus: empty tenant_id"))
+	if err := ValidateTenantID(requested); err != nil {
+		return "", connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	return requested, nil
 }
 
-// Publish implements buspbconnect.BusServiceHandler.
-func (s *Server) Publish(ctx context.Context, req *connect.Request[buspb.PublishRequest]) (*connect.Response[buspb.PublishResponse], error) {
+func connectBusErr(err error) error {
+	switch {
+	case errors.Is(err, ErrClosed):
+		cerr := connect.NewError(connect.CodeFailedPrecondition, ErrClosed)
+		cerr.Meta().Set(headerBusError, busErrorClosed)
+		return cerr
+	case errors.Is(err, context.Canceled):
+		return connect.NewError(connect.CodeCanceled, err)
+	case errors.Is(err, context.DeadlineExceeded):
+		return connect.NewError(connect.CodeDeadlineExceeded, err)
+	default:
+		return connect.NewError(connect.CodeInternal, err)
+	}
+}
+
+func (h *rpcHandler) Publish(ctx context.Context, req *connect.Request[buspb.PublishRequest]) (*connect.Response[buspb.PublishResponse], error) {
+	s := h.s
 	tenantID, err := s.resolveTenant(ctx, req.Header(), req.Msg.GetTenantId())
 	if err != nil {
 		return nil, err
@@ -173,25 +326,26 @@ func (s *Server) Publish(ctx context.Context, req *connect.Request[buspb.Publish
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("bus: invalid JSON payload"))
 	}
 
+	ctx = telemetry.ExtractHeaders(ctx, req.Header())
+	if tc := req.Msg.GetTraceContext(); len(tc) > 0 {
+		ctx = telemetry.ExtractMap(ctx, tc)
+	}
 	tb := s.mgr.Bus(tenantID)
 	seq, err := tb.t.publish(ctx, Type(req.Msg.GetType()), req.Msg.GetAgentId(), req.Msg.GetTraceId(), payload)
 	if err != nil {
-		switch {
-		case errors.Is(err, ErrClosed):
-			return nil, connect.NewError(connect.CodeFailedPrecondition, ErrClosed)
-		case errors.Is(err, context.Canceled):
-			return nil, connect.NewError(connect.CodeCanceled, err)
-		case errors.Is(err, context.DeadlineExceeded):
-			return nil, connect.NewError(connect.CodeDeadlineExceeded, err)
-		default:
-			return nil, connect.NewError(connect.CodeInternal, err)
-		}
+		return nil, connectBusErr(err)
 	}
 	return connect.NewResponse(&buspb.PublishResponse{Seq: seq}), nil
 }
 
-// CloseTenant implements buspbconnect.BusServiceHandler.
-func (s *Server) CloseTenant(ctx context.Context, req *connect.Request[buspb.CloseTenantRequest]) (*connect.Response[buspb.CloseTenantResponse], error) {
+func (h *rpcHandler) CloseTenant(ctx context.Context, req *connect.Request[buspb.CloseTenantRequest]) (*connect.Response[buspb.CloseTenantResponse], error) {
+	s := h.s
+	if err := s.checkAuthToken(req.Header()); err != nil {
+		return nil, err
+	}
+	if s.disableCloseTenant {
+		return nil, connect.NewError(connect.CodePermissionDenied, ErrPermissionDenied)
+	}
 	tenantID, err := s.resolveTenant(ctx, req.Header(), req.Msg.GetTenantId())
 	if err != nil {
 		return nil, err
@@ -200,8 +354,11 @@ func (s *Server) CloseTenant(ctx context.Context, req *connect.Request[buspb.Clo
 	return connect.NewResponse(&buspb.CloseTenantResponse{}), nil
 }
 
-// Stream implements buspbconnect.BusServiceHandler.
-func (s *Server) Stream(ctx context.Context, stream *connect.BidiStream[buspb.StreamRequest, buspb.StreamResponse]) error {
+func (h *rpcHandler) Stream(ctx context.Context, stream *connect.BidiStream[buspb.StreamRequest, buspb.StreamResponse]) error {
+	s := h.s
+	if err := s.checkAuthToken(stream.RequestHeader()); err != nil {
+		return err
+	}
 	firstReq, err := stream.Receive()
 	if errors.Is(err, io.EOF) {
 		return nil
@@ -252,7 +409,7 @@ func (s *Server) Stream(ctx context.Context, stream *connect.BidiStream[buspb.St
 		sendWg.Wait()
 	}()
 
-	unsub := tb.t.subscribe("*", func(e rawEvent) error {
+	unsub, err := tb.t.subscribe(ctx, "*", func(e rawEvent) error {
 		if !matchesAny(e.Type) {
 			return nil
 		}
@@ -262,14 +419,18 @@ func (s *Server) Stream(ctx context.Context, stream *connect.BidiStream[buspb.St
 					Seq:          e.Seq,
 					Type:         string(e.Type),
 					AgentId:      e.AgentID,
-					TraceId:      e.TraceID,
+					TraceId:      e.CorrelationID,
 					TimeUnixNano: e.Time.UnixNano(),
 					Payload:      e.Payload,
+					TraceContext: maps.Clone(e.TraceContext),
 				},
 			},
 		})
 		return nil
 	})
+	if err != nil {
+		return connectBusErr(err)
+	}
 	defer unsub()
 
 	unhook := tb.t.addCloseHook(func() {

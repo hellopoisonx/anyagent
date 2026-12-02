@@ -2,54 +2,36 @@ package builtin
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
-	"encoding/hex"
 	"fmt"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
-	"anyagent/pkg/ai"
 	"anyagent/pkg/bus"
 	"anyagent/pkg/resource"
 )
 
-const (
-	TypeTime                    = "time"
-	EventTimeDelivered bus.Type = "time.delivered"
+// DeliveryStatus is the lifecycle state of a scheduled time:// delivery.
+type DeliveryStatus string
 
-	DeliveryPending   = "pending"
-	DeliveryDelivered = "delivered"
-	DeliveryFailed    = "failed"
-	DeliveryCancelled = "cancelled"
+const (
+	DeliveryPending   DeliveryStatus = "pending"
+	DeliveryDelivered DeliveryStatus = "delivered"
+	DeliveryFailed    DeliveryStatus = "failed"
+	DeliveryCancelled DeliveryStatus = "cancelled"
 
 	maxTrackedDeliveries = 512
 )
 
-type TimeDelivered struct {
-	ID        string    `json:"id"`
-	Target    string    `json:"target,omitempty"`
-	DeliverAt time.Time `json:"deliverAt"`
-	Content   string    `json:"content"`
-}
-
-func (d TimeDelivered) Message() ai.Message {
-	return ai.Message{
-		Role:    ai.RoleNotification,
-		Content: fmt.Sprintf("scheduled delivery arrived: %s\n%s", d.ID, d.Content),
-	}
-}
-
 type Delivery struct {
-	ID          string    `json:"id"`
-	Target      string    `json:"target,omitempty"`
-	Content     string    `json:"content"`
-	DeliverAt   time.Time `json:"deliverAt"`
-	DeliveredAt time.Time `json:"deliveredAt,omitempty"`
-	Status      string    `json:"status"`
-	Error       string    `json:"error,omitempty"`
+	ID          string         `json:"id"`
+	Target      string         `json:"target,omitempty"`
+	Content     string         `json:"content"`
+	DeliverAt   time.Time      `json:"deliverAt"`
+	DeliveredAt time.Time      `json:"deliveredAt,omitempty"`
+	Status      DeliveryStatus `json:"status"`
+	Error       string         `json:"error,omitempty"`
 }
 
 type scheduledItem struct {
@@ -105,7 +87,7 @@ func (s *Scheduler) Close() {
 	}
 }
 
-func (s *Scheduler) schedule(ctx context.Context, deliverAt time.Time, target, content string) (Delivery, error) {
+func (s *Scheduler) schedule(ctx context.Context, deliverAt time.Time, target string, targetLink resource.Link, content string) (Delivery, error) {
 	id := newDeliveryID()
 	d := Delivery{
 		ID:        id,
@@ -133,13 +115,13 @@ func (s *Scheduler) schedule(ctx context.Context, deliverAt time.Time, target, c
 	it.timer = time.AfterFunc(delay, func() {
 		var err error
 		if target != "" {
-			_, err = resource.Write(deliveryCtx, target, content)
+			_, err = resource.WriteLink(deliveryCtx, targetLink, content)
 		} else {
-			b, ok := bus.FromContext(deliveryCtx)
+			b, ok := resource.BusFrom(deliveryCtx)
 			if !ok {
 				err = fmt.Errorf("%w: time delivery requires bus in context", resource.ErrUnavailable)
 			} else {
-				_, err = bus.Publish(b, deliveryCtx, EventTimeDelivered, resource.AgentIDFrom(deliveryCtx), TimeDelivered{
+				_, err = bus.Publish(deliveryCtx, b, resource.EventTimeDelivered, resource.AgentIDFrom(deliveryCtx), resource.TimeDelivered{
 					ID:        id,
 					DeliverAt: deliverAt,
 					Content:   content,
@@ -185,47 +167,50 @@ func (s *Scheduler) evictFinishedLocked() {
 type schedulerKey struct{}
 
 var (
-	defaultScheduler = NewScheduler()
-	busSchedulersMu  sync.Mutex
-	busSchedulers    = map[*bus.Bus]*Scheduler{}
+	busSchedulersMu sync.Mutex
+	busSchedulers   = map[*bus.Bus]*Scheduler{}
 )
 
 func WithScheduler(ctx context.Context, s *Scheduler) context.Context {
 	return context.WithValue(ctx, schedulerKey{}, s)
 }
 
-func schedulerFrom(ctx context.Context) *Scheduler {
-	if ctx != nil {
-		if s, ok := ctx.Value(schedulerKey{}).(*Scheduler); ok && s != nil {
-			return s
-		}
-		if b, ok := bus.FromContext(ctx); ok {
+func ensureScheduler(ctx context.Context) (*Scheduler, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	if s, ok := ctx.Value(schedulerKey{}).(*Scheduler); ok && s != nil {
+		return s, true
+	}
+	b, ok := resource.BusFrom(ctx)
+	if !ok {
+		return nil, false
+	}
+	busSchedulersMu.Lock()
+	s := busSchedulers[b]
+	created := false
+	if s == nil {
+		s = NewScheduler()
+		busSchedulers[b] = s
+		created = true
+	}
+	busSchedulersMu.Unlock()
+	if created {
+		b.OnClose(func() {
 			busSchedulersMu.Lock()
-			s := busSchedulers[b]
-			created := false
-			if s == nil {
-				s = NewScheduler()
-				busSchedulers[b] = s
-				created = true
+			if busSchedulers[b] == s {
+				delete(busSchedulers, b)
 			}
 			busSchedulersMu.Unlock()
-			if created {
-				b.OnClose(func() {
-					busSchedulersMu.Lock()
-					delete(busSchedulers, b)
-					busSchedulersMu.Unlock()
-					s.Close()
-				})
-			}
-			return s
-		}
+			s.Close()
+		})
 	}
-	return defaultScheduler
+	return s, true
 }
 
 type timeResolver struct{}
 
-func (timeResolver) Type() string { return TypeTime }
+func (timeResolver) Type() string { return resource.TypeTime }
 
 func (timeResolver) Resolve(ctx context.Context, link resource.Link) (resource.Result, error) {
 	trimmed := strings.TrimPrefix(link.Path, "/")
@@ -233,7 +218,11 @@ func (timeResolver) Resolve(ctx context.Context, link resource.Link) (resource.R
 		if id == "" {
 			return resource.Result{}, fmt.Errorf("%w: empty delivery id in %q", resource.ErrInvalidLink, link.Raw)
 		}
-		d, found := schedulerFrom(ctx).Load(id)
+		sched, ok := ensureScheduler(ctx)
+		if !ok {
+			return resource.Result{}, fmt.Errorf("%w: time delivery lookup requires scheduler or bus in context", resource.ErrUnavailable)
+		}
+		d, found := sched.Load(id)
 		if !found {
 			return resource.Result{}, fmt.Errorf("%w: delivery %q", resource.ErrNotFound, id)
 		}
@@ -263,7 +252,7 @@ func (timeResolver) Resolve(ctx context.Context, link resource.Link) (resource.R
 	if err != nil {
 		return resource.Result{}, err
 	}
-	if err := validateWritableTarget(target); err != nil {
+	if _, err := validateWritableTarget(target); err != nil {
 		return resource.Result{}, err
 	}
 	delay := time.Until(deliverAt)
@@ -291,23 +280,28 @@ func (timeResolver) Write(ctx context.Context, link resource.Link, content strin
 	if err != nil {
 		return resource.Result{}, err
 	}
-	if err := validateWritableTarget(target); err != nil {
+	targetLink, err := validateWritableTarget(target)
+	if err != nil {
 		return resource.Result{}, err
 	}
 	if target == "" {
-		if _, ok := bus.FromContext(ctx); !ok {
+		if _, ok := resource.BusFrom(ctx); !ok {
 			return resource.Result{}, fmt.Errorf("%w: time link without target requires bus in context", resource.ErrUnavailable)
 		}
 	}
 
-	d, err := schedulerFrom(ctx).schedule(ctx, deliverAt, target, content)
+	sched, ok := ensureScheduler(ctx)
+	if !ok {
+		return resource.Result{}, fmt.Errorf("%w: time scheduling requires scheduler or bus in context", resource.ErrUnavailable)
+	}
+	d, err := sched.schedule(ctx, deliverAt, target, targetLink, content)
 	if err != nil {
 		return resource.Result{}, err
 	}
 	handle := resource.Link{
-		Type: TypeTime,
+		Type: resource.TypeTime,
 		Path: "delivery/" + d.ID,
-		Raw:  resource.Format(TypeTime, "delivery/"+d.ID),
+		Raw:  resource.Format(resource.TypeTime, "delivery/"+d.ID),
 	}
 	summary := fmt.Sprintf("scheduled delivery %s at %s", d.ID, d.DeliverAt.UTC().Format(time.RFC3339))
 	if d.Target != "" {
@@ -325,22 +319,22 @@ func (timeResolver) Write(ctx context.Context, link resource.Link, content strin
 	}, nil
 }
 
-func validateWritableTarget(target string) error {
+func validateWritableTarget(target string) (resource.Link, error) {
 	if target == "" {
-		return nil
+		return resource.Link{}, nil
 	}
 	targetLink, err := resource.Parse(target)
 	if err != nil {
-		return fmt.Errorf("%w: target %q: %v", resource.ErrInvalidLink, target, err)
+		return resource.Link{}, fmt.Errorf("%w: target %q: %v", resource.ErrInvalidLink, target, err)
 	}
 	r, ok := resource.Lookup(targetLink.Type)
 	if !ok {
-		return fmt.Errorf("%w: %s", resource.ErrUnknownType, targetLink.Type)
+		return resource.Link{}, fmt.Errorf("%w: %s", resource.ErrUnknownType, targetLink.Type)
 	}
 	if _, writable := r.(resource.Writer); !writable {
-		return fmt.Errorf("%w: %s", resource.ErrReadOnly, targetLink.Type)
+		return resource.Link{}, fmt.Errorf("%w: %s", resource.ErrReadOnly, targetLink.Type)
 	}
-	return nil
+	return targetLink, nil
 }
 
 func parseTimeLink(link resource.Link, now time.Time) (time.Time, string, error) {
@@ -426,11 +420,7 @@ func parseWhen(mode, spec string, now time.Time) (time.Time, error) {
 }
 
 func newDeliveryID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		binary.BigEndian.PutUint64(b[:], uint64(time.Now().UnixNano()))
-	}
-	return "dlv_" + hex.EncodeToString(b[:])
+	return "dlv_" + bus.NewHexID(8)
 }
 
 func init() { resource.Register(timeResolver{}) }

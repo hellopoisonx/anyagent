@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"anyagent/pkg/ai"
@@ -30,15 +31,14 @@ type expandArgs struct {
 var expandDefinition = tools.Definition{
 	Tool: ai.Tool{
 		Name: "expand_tool_result",
-		Description: "Page through the full output of a tool result that was " +
-			"truncated (its tool_result carried a truncation stub). Pass the " +
-			"call_id from the stub; offset/limit select the byte window.",
+		Description: "Page through the full content of a stored tool result or any <type>://<path> resource URI " +
+			"(plain call_id defaults to manifest://). Pass the call_id or resource URI; offset/limit select the byte window.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"call_id": str("call_id of the truncated tool_result, from the stub"),
-				"offset":  num("0-based byte offset into the full output (default 0)"),
-				"limit":   num("maximum bytes to return per page (default 4096)"),
+				"call_id": str("call_id of a truncated tool_result (defaults to manifest://) or any <type>://<path> resource URI"),
+				"offset":  integer("0-based byte offset into the full output (default 0)"),
+				"limit":   integer("maximum bytes to return per page (default 4096)"),
 			},
 			"required":             []string{"call_id"},
 			"additionalProperties": false,
@@ -56,45 +56,14 @@ func (expandTool) Execute(ctx context.Context, args string) (string, error) {
 	if err := decode(args, &a); err != nil {
 		return "", fmt.Errorf("expand_tool_result: %w", err)
 	}
-	id := a.CallID
-	if id == "" {
+	if a.CallID == "" {
 		return "", fmt.Errorf("expand_tool_result: call_id must not be empty")
 	}
-	var full string
-	if resource.IsLink(id) {
-		link, parseErr := resource.Parse(id)
-		if parseErr != nil {
-			return "", fmt.Errorf("expand_tool_result: %w", parseErr)
-		}
-		if link.Type != "manifest" {
-			return "", fmt.Errorf("expand_tool_result: expected manifest:// link, got %q", link.Type)
-		}
-		id = strings.TrimPrefix(link.Path, "/")
-		if id == "" {
-			return "", fmt.Errorf("expand_tool_result: call_id must not be empty")
-		}
-		link.Query = url.Values{}
-		res, resolveErr := resource.ResolveLink(ctx, link)
-		if resolveErr != nil {
-			if errors.Is(resolveErr, resource.ErrNotFound) {
-				return "", fmt.Errorf("expand_tool_result: no stored output for call_id %q (only truncated tool results are stored)", id)
-			}
-			return "", fmt.Errorf("expand_tool_result: %w", resolveErr)
-		}
-		if status, _ := res.Meta["status"].(string); status == tools.ManifestRunning {
-			return res.Content, nil
-		}
-		full = res.Content
-	} else {
-		var ok bool
-		full, ok = tools.LoadToolOutput(id)
-		if !ok {
-			return "", fmt.Errorf("expand_tool_result: no stored output for call_id %q (only truncated tool results are stored)", id)
-		}
+	link, err := resource.Normalize(a.CallID, resource.TypeManifest)
+	if err != nil {
+		return "", fmt.Errorf("expand_tool_result: %w", err)
 	}
-	if a.Offset < 0 {
-		a.Offset = 0
-	}
+	offset := max(a.Offset, 0)
 	limit := a.Limit
 	if limit <= 0 {
 		limit = defaultExpandPage
@@ -102,22 +71,57 @@ func (expandTool) Execute(ctx context.Context, args string) (string, error) {
 	if limit > maxExpandPage {
 		limit = maxExpandPage
 	}
-	if a.Offset > len(full) {
-		a.Offset = len(full)
+
+	label := link.String()
+	if link.Type == resource.TypeManifest {
+		id := strings.TrimPrefix(link.Path, "/")
+		if id == "" {
+			return "", fmt.Errorf("expand_tool_result: call_id must not be empty")
+		}
+		label = id
+		link.Query = url.Values{
+			"offset": {strconv.Itoa(offset)},
+			"limit":  {strconv.Itoa(limit)},
+		}
 	}
-	end := a.Offset + limit
-	if end > len(full) {
-		end = len(full)
+
+	res, resolveErr := resource.ResolveLink(ctx, link)
+	if resolveErr != nil {
+		if link.Type == resource.TypeManifest && errors.Is(resolveErr, resource.ErrNotFound) {
+			return "", fmt.Errorf("expand_tool_result: no stored output for call_id %q (only truncated tool results are stored)", label)
+		}
+		return "", fmt.Errorf("expand_tool_result: %w", resolveErr)
 	}
-	var b strings.Builder
-	if end > a.Offset {
-		fmt.Fprintf(&b, "expand_tool_result %s: bytes %d-%d of %d\n", id, a.Offset, end-1, len(full))
+
+	var page string
+	var pageOffset, pageEnd, total, remaining int
+	if link.Type == resource.TypeManifest {
+		if res.Meta["status"] == tools.ManifestRunning {
+			return res.Content, nil
+		}
+		page = res.Content
+		pageOffset, _ = res.Meta["offset"].(int)
+		pageEnd, _ = res.Meta["end"].(int)
+		remaining, _ = res.Meta["remaining"].(int)
+		total = pageEnd + remaining
 	} else {
-		fmt.Fprintf(&b, "expand_tool_result %s: offset %d at end of output (total %d bytes)\n", id, a.Offset, len(full))
+		full := res.Content
+		pageOffset = min(offset, len(full))
+		pageEnd = min(pageOffset+limit, len(full))
+		total = len(full)
+		remaining = total - pageEnd
+		page = full[pageOffset:pageEnd]
 	}
-	b.WriteString(full[a.Offset:end])
-	if end < len(full) {
-		fmt.Fprintf(&b, "\n[%d bytes remain; call again with offset %d]", len(full)-end, end)
+
+	var b strings.Builder
+	if pageEnd > pageOffset {
+		fmt.Fprintf(&b, "expand_tool_result %s: bytes %d-%d of %d\n", label, pageOffset, pageEnd-1, total)
+	} else {
+		fmt.Fprintf(&b, "expand_tool_result %s: offset %d at end of output (total %d bytes)\n", label, pageOffset, total)
+	}
+	b.WriteString(page)
+	if remaining > 0 {
+		fmt.Fprintf(&b, "\n[%d bytes remain; call again with offset %d]", remaining, pageEnd)
 	}
 	return b.String(), nil
 }

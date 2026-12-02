@@ -20,7 +20,7 @@ func TestToolPermissions(t *testing.T) {
 		"bash":               tools.PermExec,
 	}
 	for name, perm := range want {
-		got, ok := tools.PermissionOf(name)
+		got, ok := tools.PermissionForTenant("", name)
 		if !ok {
 			t.Errorf("tool %q is not registered", name)
 			continue
@@ -28,7 +28,7 @@ func TestToolPermissions(t *testing.T) {
 		if got != perm {
 			t.Errorf("tool %q permission = %q, want %q", name, got, perm)
 		}
-		def, ok := tools.DefinitionOf(name)
+		def, ok := tools.DefinitionForTenant("", name)
 		if !ok {
 			t.Errorf("tool %q definition missing", name)
 			continue
@@ -36,6 +36,26 @@ func TestToolPermissions(t *testing.T) {
 		if def.Visibility != tools.VisibilityPreinstalled || def.TenantID != "" || !def.Enabled {
 			t.Errorf("tool %q def = (visibility=%q, tenantID=%q, enabled=%v), want (preinstalled, \"\", true)",
 				name, def.Visibility, def.TenantID, def.Enabled)
+		}
+	}
+}
+
+func TestSchemaIntegerFields(t *testing.T) {
+	cases := map[string][]string{
+		"read":               {"offset", "limit", "depth"},
+		"expand_tool_result": {"offset", "limit"},
+	}
+	for toolName, fields := range cases {
+		def, ok := tools.DefinitionForTenant("", toolName)
+		if !ok {
+			t.Fatalf("tool %q not registered", toolName)
+		}
+		props, _ := def.Parameters["properties"].(map[string]any)
+		for _, field := range fields {
+			prop, _ := props[field].(map[string]any)
+			if got := prop["type"]; got != "integer" {
+				t.Errorf("%s.%s schema type = %v, want integer", toolName, field, got)
+			}
 		}
 	}
 }

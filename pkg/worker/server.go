@@ -1,68 +1,50 @@
 package worker
 
 import (
-	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"sync"
-
-	"connectrpc.com/connect"
 
 	"anyagent/pkg/bus"
 )
 
 // NewHTTPServer builds an HTTP/1.1 + HTTP/2 (h2c) server for one isolated
-// tenant gVisor Sandbox Pod: it serves /healthz for Kubernetes probes and
-// BusService for the control-plane bus bridge.
+// tenant gVisor Sandbox Pod: it serves /healthz and /readyz for Kubernetes
+// probes and BusService for the control-plane bus bridge.
 //
 // When tenantID is non-empty, BusService is hard-pinned to tenantID from boot.
 // When tenantID is empty (SandboxWarmPool pre-warmed Pods), /healthz reports ok
 // immediately and the first BusService RPC permanently latches the Pod to the
 // claiming tenant, rejecting any cross-tenant traffic thereafter.
-func NewHTTPServer(addr, tenantID string) (*http.Server, *bus.Manager) {
+func NewHTTPServer(addr, tenantID string, opts ...Option) (*http.Server, *bus.Manager) {
 	mgr := bus.NewManager()
+	AttachManager(mgr, opts...)
+
+	var cfg Service
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 
 	var (
 		mu          sync.Mutex
 		boundTenant = tenantID
-		serverOpt   bus.ServerOption
+		tenantOpt   bus.ServerOption
 	)
 	if tenantID != "" {
-		mgr.OnTenant(nil) // explicit: prevent any fallback hook recursion
-		AttachTenant(tenantID, mgr.Bus(tenantID))
-		serverOpt = bus.WithPinnedTenant(tenantID)
+		mgr.Bus(tenantID)
+		tenantOpt = bus.WithPinnedTenant(tenantID)
 	} else {
-		mgr.OnTenant(func(tid string, b *bus.Bus) {
-			AttachTenant(tid, b)
-		})
-		serverOpt = bus.WithTenantAuthorizer(func(_ context.Context, header http.Header, requested string) (string, error) {
-			hdr := header.Get(bus.HeaderTenantID)
-			if hdr != "" && requested != "" && hdr != requested {
-				return "", connect.NewError(connect.CodePermissionDenied,
-					fmt.Errorf("bus: mismatched tenant header %q vs request %q", hdr, requested))
-			}
-			tid := requested
-			if tid == "" {
-				tid = hdr
-			}
-			if tid == "" {
-				return "", connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("bus: empty tenant_id"))
-			}
+		tenantOpt = bus.WithLatchingTenant(func(tid string) {
 			mu.Lock()
-			defer mu.Unlock()
-			if boundTenant == "" {
-				boundTenant = tid
-				return tid, nil
-			}
-			if tid != boundTenant {
-				return "", connect.NewError(connect.CodePermissionDenied,
-					fmt.Errorf("bus: tenant %q forbidden on warm worker bound to %q", tid, boundTenant))
-			}
-			return tid, nil
+			boundTenant = tid
+			mu.Unlock()
 		})
 	}
-
+	serverOpts := make([]bus.ServerOption, 0, len(cfg.busServerOpts)+1)
+	serverOpts = append(serverOpts, cfg.busServerOpts...)
+	serverOpts = append(serverOpts, tenantOpt)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		mu.Lock()
@@ -74,15 +56,23 @@ func NewHTTPServer(addr, tenantID string) (*http.Server, *bus.Manager) {
 			"tenantID": tid,
 		})
 	})
-	path, h := bus.NewServer(mgr, serverOpt).Handler()
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if mgr.Closed() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "not_ready", "error": "bus manager closed"})
+			return
+		}
+		mu.Lock()
+		tid := boundTenant
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"status":   "ready",
+			"tenantID": tid,
+		})
+	})
+	path, h := bus.NewServer(mgr, serverOpts...).Handler()
 	mux.Handle(path, h)
 
-	var p http.Protocols
-	p.SetHTTP1(true)
-	p.SetUnencryptedHTTP2(true)
-	return &http.Server{
-		Addr:      addr,
-		Handler:   mux,
-		Protocols: &p,
-	}, mgr
+	return bus.NewH2CServer(addr, mux), mgr
 }

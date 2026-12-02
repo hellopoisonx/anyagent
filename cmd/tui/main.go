@@ -1,12 +1,15 @@
 // Command tui is a minimal terminal client for a running anyagent backend
-// (cmd/anyagent). Stdlib only: it creates one agent over REST, then loops
-// reading lines from stdin and streaming each run's SSE events to the
-// terminal. A tool call the backend holds for approval prints a card and
-// the run resumes once the verdict is posted.
+// (cmd/anyagent). It depends only on the stdlib and pkg/webproto wire types:
+// it creates one agent over REST, then loops reading lines from stdin and
+// streaming each run's SSE events to the terminal. A tool call the backend
+// holds for approval prints a card and the run resumes once the verdict is
+// posted.
 //
 // Environment:
 //
 //	ANYAGENT_URL           backend base URL (default "http://127.0.0.1:8080")
+//	ANYAGENT_AUTH_TOKEN    optional Bearer token for authenticated backends
+//	ANYAGENT_TENANT        optional X-Anyagent-Tenant header
 //	ANYAGENT_ADAPTER       adapter ID (default "deepseek")
 //	ANYAGENT_MODEL         model name (default "deepseek-flash")
 //	ANYAGENT_APPROVAL_MODE tool approval mode of the session: yolo (default),
@@ -18,6 +21,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,10 +29,12 @@ import (
 	"net/url"
 	"os"
 	"strings"
+
+	"anyagent/pkg/webproto"
 )
 
-func env(key, def string) string {
-	if v := os.Getenv(key); v != "" {
+func envOr(getenv func(string) string, key, def string) string {
+	if v := getenv(key); v != "" {
 		return v
 	}
 	return def
@@ -39,20 +45,6 @@ func fail(format string, args ...any) {
 	os.Exit(1)
 }
 
-// sseEvent mirrors loop.Event — the wire form the backend forwards as SSE.
-type sseEvent struct {
-	Type       string `json:"type"`
-	Turn       int    `json:"turn,omitempty"`
-	Delta      string `json:"delta,omitempty"`
-	CallID     string `json:"callID,omitempty"`
-	Name       string `json:"name,omitempty"`
-	Arguments  string `json:"arguments,omitempty"`
-	Permission string `json:"permission,omitempty"`
-	Approved   *bool  `json:"approved,omitempty"`
-	Remember   bool   `json:"remember,omitempty"`
-	Output     string `json:"output,omitempty"`
-}
-
 const (
 	dim    = "\x1b[2m"
 	red    = "\x1b[31m"
@@ -61,22 +53,83 @@ const (
 	reset  = "\x1b[0m"
 )
 
+type tuiClient struct {
+	base      string
+	authToken string
+	tenantID  string
+	http      *http.Client
+	out       io.Writer
+}
+
+func (c *tuiClient) writer() io.Writer {
+	if c.out != nil {
+		return c.out
+	}
+	return os.Stdout
+}
+
+func (c *tuiClient) postJSON(ctx context.Context, path string, payload any) (*http.Response, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.authToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.authToken)
+	}
+	if c.tenantID != "" {
+		req.Header.Set("X-Anyagent-Tenant", c.tenantID)
+	}
+	return c.http.Do(req)
+}
+
+func parseApprovalMode(raw string) (webproto.ApprovalMode, error) {
+	mode := webproto.ApprovalMode(strings.TrimSpace(raw))
+	switch mode {
+	case webproto.ApprovalYolo, webproto.ApprovalWrite, webproto.ApprovalReadOnly, webproto.ApprovalAsk:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid ANYAGENT_APPROVAL_MODE %q (want yolo, write, read_only, or ask)", raw)
+	}
+}
+
 func main() {
-	base := strings.TrimRight(env("ANYAGENT_URL", "http://127.0.0.1:8080"), "/")
-	adapter := env("ANYAGENT_ADAPTER", "deepseek")
-	model := env("ANYAGENT_MODEL", "deepseek-flash")
+	if err := run(context.Background(), os.Getenv, os.Stdin, os.Stdout); err != nil {
+		fail("%v", err)
+	}
+}
 
-	mode := env("ANYAGENT_APPROVAL_MODE", "yolo")
+func run(ctx context.Context, getenv func(string) string, r io.Reader, out io.Writer) error {
+	client := &tuiClient{
+		base:      strings.TrimRight(envOr(getenv, "ANYAGENT_URL", "http://127.0.0.1:8080"), "/"),
+		authToken: strings.TrimSpace(getenv("ANYAGENT_AUTH_TOKEN")),
+		tenantID:  strings.TrimSpace(getenv("ANYAGENT_TENANT")),
+		http:      http.DefaultClient,
+		out:       out,
+	}
+	adapter := envOr(getenv, "ANYAGENT_ADAPTER", "deepseek")
+	model := envOr(getenv, "ANYAGENT_MODEL", "deepseek-flash")
+	mode, err := parseApprovalMode(envOr(getenv, "ANYAGENT_APPROVAL_MODE", string(webproto.ApprovalYolo)))
+	if err != nil {
+		return err
+	}
 
-	agentID := createAgent(base, adapter, model, os.Getenv("DEEPSEEK_API_KEY"), mode)
-	fmt.Printf("%s[%s]%s %s approval=%s; type a message, /agent shows the ID, /quit exits.\n",
+	agentID, err := client.createAgent(ctx, adapter, model, getenv("DEEPSEEK_API_KEY"), mode)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "%s[%s]%s %s approval=%s; type a message, /agent shows the ID, /quit exits.\n",
 		bold, agentID, reset, model, mode)
 
-	in := bufio.NewScanner(os.Stdin)
+	in := bufio.NewScanner(r)
 	for {
-		fmt.Print("you> ")
+		fmt.Fprint(out, "you> ")
 		if !in.Scan() {
-			break // EOF (Ctrl+D)
+			return in.Err()
 		}
 		line := strings.TrimSpace(in.Text())
 		if line == "" {
@@ -84,52 +137,45 @@ func main() {
 		}
 		switch line {
 		case "/quit":
-			fmt.Println("bye")
-			return
+			fmt.Fprintln(out, "bye")
+			return nil
 		case "/agent":
-			fmt.Println(agentID)
+			fmt.Fprintln(out, agentID)
 			continue
 		}
-		if err := run(in, base, agentID, line); err != nil {
-			fmt.Printf("%serror: %v%s\n", red, err, reset)
+		if err := client.runTurn(ctx, in, agentID, line); err != nil {
+			fmt.Fprintf(out, "%serror: %v%s\n", red, err, reset)
 		}
 	}
 }
 
-// createAgent POSTs /api/agents and returns the new session ID; apiKey is
-// passed through so the backend adapter can authenticate (empty allowed if
-// the backend has its own key); approvalMode selects the tool approval
-// gate (yolo, write, read_only, ask).
-func createAgent(base, adapter, model, apiKey, approvalMode string) string {
-	body, _ := json.Marshal(map[string]string{
-		"adapter":      adapter,
-		"model":        model,
-		"apiKey":       apiKey,
-		"approvalMode": approvalMode,
+func (c *tuiClient) createAgent(ctx context.Context, adapter, model, apiKey string, approvalMode webproto.ApprovalMode) (string, error) {
+	resp, err := c.postJSON(ctx, "/api/agents", webproto.SessionCreateRequest{
+		Adapter:      adapter,
+		Model:        model,
+		APIKey:       apiKey,
+		ApprovalMode: approvalMode,
 	})
-	resp, err := http.Post(base+"/api/agents", "application/json", bytes.NewReader(body))
 	if err != nil {
-		fail("create agent: %v (is the backend running at %s?)", err, base)
+		return "", fmt.Errorf("create agent: %w (is the backend running at %s?)", err, c.base)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		fail("create agent: HTTP %d: %s", resp.StatusCode, b)
+		return "", fmt.Errorf("create agent: HTTP %d: %s", resp.StatusCode, b)
 	}
-	var created struct {
-		ID string `json:"id"`
+	var created webproto.SessionSummary
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		return "", fmt.Errorf("decode created agent: %w", err)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil || created.ID == "" {
-		fail("decode created agent: %v", err)
+	if created.ID == "" {
+		return "", fmt.Errorf("decode created agent: missing session id")
 	}
-	return created.ID
+	return created.ID, nil
 }
 
-// run streams one /runs SSE cycle, rendering events as they arrive. kbd
-// answers the approval card when the backend parks a tool call.
-func run(kbd *bufio.Scanner, base, agentID, input string) error {
-	body, _ := json.Marshal(map[string]string{"input": input})
-	resp, err := http.Post(base+"/api/agents/"+agentID+"/runs", "application/json", bytes.NewReader(body))
+func (c *tuiClient) runTurn(ctx context.Context, kbd *bufio.Scanner, agentID, input string) error {
+	resp, err := c.postJSON(ctx, "/api/agents/"+agentID+"/runs", webproto.RunRequest{Input: input})
 	if err != nil {
 		return err
 	}
@@ -139,6 +185,7 @@ func run(kbd *bufio.Scanner, base, agentID, input string) error {
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, b)
 	}
 
+	out := c.writer()
 	in := bufio.NewScanner(resp.Body)
 	in.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for in.Scan() {
@@ -146,45 +193,44 @@ func run(kbd *bufio.Scanner, base, agentID, input string) error {
 		if !strings.HasPrefix(line, "data: ") {
 			continue
 		}
-		var ev sseEvent
+		var ev webproto.RunEvent
 		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err != nil {
 			return fmt.Errorf("decode event %q: %w", line, err)
 		}
-		render(ev)
+		render(out, ev)
 		switch ev.Type {
-		case "approval_required":
-			dec, ok := askApproval(kbd, ev)
+		case webproto.KindApprovalRequired:
+			dec, ok := askApproval(kbd, out, ev)
 			if !ok {
 				return fmt.Errorf("approval for %s abandoned: stdin closed", ev.Name)
 			}
-			if err := resolve(base, agentID, ev.CallID, dec); err != nil {
+			if err := c.postApproval(ctx, agentID, ev.CallID, dec); err != nil {
 				return fmt.Errorf("resolve approval: %w", err)
 			}
-		case "done", "error":
+		case webproto.KindDone, webproto.KindError:
 			return nil
 		}
 	}
 	return in.Err()
 }
 
-// render prints one event; reasoning is dimmed, text streams inline.
-func render(ev sseEvent) {
+func render(out io.Writer, ev webproto.RunEvent) {
 	switch ev.Type {
-	case "turn":
-		fmt.Printf("%s-- turn %d --%s\n", dim, ev.Turn, reset)
-	case "reasoning":
-		fmt.Printf("%s%s%s", dim, ev.Delta, reset)
-	case "text":
-		fmt.Print(ev.Delta)
-	case "tool_call":
-		fmt.Printf("\n%s[tool] %s(%s)%s\n", dim, ev.Name, ev.Arguments, reset)
-	case "tool_result":
-		out := ev.Output
-		if len(out) > 200 {
-			out = out[:200] + "…"
+	case webproto.KindTurn:
+		fmt.Fprintf(out, "%s-- turn %d --%s\n", dim, ev.Turn, reset)
+	case webproto.KindReasoning:
+		fmt.Fprintf(out, "%s%s%s", dim, ev.Delta, reset)
+	case webproto.KindText:
+		fmt.Fprint(out, ev.Delta)
+	case webproto.KindToolCall:
+		fmt.Fprintf(out, "\n%s[tool] %s(%s)%s\n", dim, ev.Name, ev.Arguments, reset)
+	case webproto.KindToolResult:
+		outStr := ev.Output
+		if len(outStr) > 200 {
+			outStr = outStr[:200] + "…"
 		}
-		fmt.Printf("%s[result] %s%s\n", dim, strings.ReplaceAll(out, "\n", " "), reset)
-	case "approval_resolved":
+		fmt.Fprintf(out, "%s[result] %s%s\n", dim, strings.ReplaceAll(outStr, "\n", " "), reset)
+	case webproto.KindApprovalResolved:
 		verdict := "denied"
 		if ev.Approved != nil && *ev.Approved {
 			verdict = "approved"
@@ -192,29 +238,22 @@ func render(ev sseEvent) {
 		if ev.Remember {
 			verdict += " (remembered)"
 		}
-		fmt.Printf("%s[approval] %s %s%s\n", dim, ev.Name, verdict, reset)
-	case "done":
-		fmt.Printf("\n%s%s%s\n\n", bold, ev.Output, reset)
-	case "error":
-		fmt.Printf("\n%s%s%s\n\n", red, ev.Output, reset)
+		fmt.Fprintf(out, "%s[approval] %s %s%s\n", dim, ev.Name, verdict, reset)
+	case webproto.KindDone:
+		fmt.Fprintf(out, "\n%s%s%s\n\n", bold, ev.Output, reset)
+	case webproto.KindError:
+		fmt.Fprintf(out, "\n%s%s%s\n\n", red, ev.Output, reset)
 	}
-}
-
-// approvalDecision mirrors the body of POST /api/agents/:id/approvals/:callID.
-type approvalDecision struct {
-	Approved bool   `json:"approved"`
-	Remember bool   `json:"remember,omitempty"`
-	Reason   string `json:"reason,omitempty"`
 }
 
 // parseVerdict reads one card answer: y/n settle this call, a/d also
 // remember the verdict for the tool; the rest of the line is the reason.
-func parseVerdict(line string) (approvalDecision, bool) {
+func parseVerdict(line string) (webproto.ApprovalDecision, bool) {
 	f := strings.Fields(strings.ToLower(line))
 	if len(f) == 0 {
-		return approvalDecision{}, false
+		return webproto.ApprovalDecision{}, false
 	}
-	dec := approvalDecision{
+	dec := webproto.ApprovalDecision{
 		Approved: f[0] == "y" || f[0] == "a",
 		Remember: f[0] == "a" || f[0] == "d",
 		Reason:   strings.Join(f[1:], " "),
@@ -223,29 +262,28 @@ func parseVerdict(line string) (approvalDecision, bool) {
 	case "y", "n", "a", "d":
 		return dec, true
 	}
-	return approvalDecision{}, false
+	return webproto.ApprovalDecision{}, false
 }
 
 // askApproval prints the approval card for ev and blocks on the verdict
 // while the run stays parked server-side. ok is false once stdin ends:
 // returning then drops the stream, which cancels the run and the call.
-func askApproval(kbd *bufio.Scanner, ev sseEvent) (approvalDecision, bool) {
-	fmt.Printf("%s┌ approval required: %s (%s) %s%s\n", yellow, ev.Name, ev.Permission, ev.CallID, reset)
-	fmt.Printf("│ %s\n", indentJSON(ev.Arguments))
-	fmt.Printf("%s└ [y] allow  [n] deny  [a] always allow  [d] always deny%s (a reason may follow)\n", yellow, reset)
+func askApproval(kbd *bufio.Scanner, out io.Writer, ev webproto.RunEvent) (webproto.ApprovalDecision, bool) {
+	fmt.Fprintf(out, "%s┌ approval required: %s (%s) %s%s\n", yellow, ev.Name, ev.Permission, ev.CallID, reset)
+	fmt.Fprintf(out, "│ %s\n", indentJSON(ev.Arguments))
+	fmt.Fprintf(out, "%s└ [y] allow  [n] deny  [a] always allow  [d] always deny%s (a reason may follow)\n", yellow, reset)
 	for {
-		fmt.Print("approval> ")
+		fmt.Fprint(out, "approval> ")
 		if !kbd.Scan() {
-			return approvalDecision{}, false
+			return webproto.ApprovalDecision{}, false
 		}
 		if dec, ok := parseVerdict(kbd.Text()); ok {
 			return dec, true
 		}
-		fmt.Println("answer y, n, a or d")
+		fmt.Fprintln(out, "answer y, n, a or d")
 	}
 }
 
-// indentJSON pretty-prints the call's arguments under the card's border.
 func indentJSON(args string) string {
 	var b bytes.Buffer
 	if json.Indent(&b, []byte(args), "", "  ") != nil {
@@ -254,12 +292,8 @@ func indentJSON(args string) string {
 	return strings.ReplaceAll(b.String(), "\n", "\n│ ")
 }
 
-// resolve posts the verdict for callID; the parked run resumes on the
-// stream that stays open behind the card.
-func resolve(base, agentID, callID string, dec approvalDecision) error {
-	body, _ := json.Marshal(dec)
-	resp, err := http.Post(base+"/api/agents/"+agentID+"/approvals/"+url.PathEscape(callID),
-		"application/json", bytes.NewReader(body))
+func (c *tuiClient) postApproval(ctx context.Context, agentID, callID string, dec webproto.ApprovalDecision) error {
+	resp, err := c.postJSON(ctx, "/api/agents/"+agentID+"/approvals/"+url.PathEscape(callID), dec)
 	if err != nil {
 		return err
 	}

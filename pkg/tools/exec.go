@@ -2,15 +2,18 @@ package tools
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
 	"anyagent/pkg/ai"
@@ -23,9 +26,6 @@ import (
 // finishes; ctxmgr subscribes to it to fold the outcome into the chain.
 const EventCompleted bus.Type = "tools.completed"
 
-// Completed is the payload of the EventCompleted event: the outcome of
-// one asynchronous tool invocation, correlated to the model's tool_call
-// via CallID and to the placeholder ToolResult via InvocationID.
 type Completed struct {
 	InvocationID string `json:"invocationID"`
 	CallID       string `json:"callID"`
@@ -34,12 +34,6 @@ type Completed struct {
 	Failed       bool   `json:"failed"`
 }
 
-// Message projects the payload onto its conversation history item: a
-// notification message — role notification agent-side, rendered as a user
-// message on the wire (see ai.RoleNotification). The content is the
-// structured async-result envelope: one header line naming the invocation
-// (plus " failed" on error) followed by the raw tool output, so the model
-// can correlate it with the placeholder tool result it already saw.
 func (c Completed) Message() ai.Message {
 	head := fmt.Sprintf("async tool result arrived: %s (invocation %s)", c.Name, c.InvocationID)
 	if c.Failed {
@@ -51,17 +45,34 @@ func (c Completed) Message() ai.Message {
 	}
 }
 
+// RunResult is the structured outcome of Executor.Run. For synchronous calls
+// AsyncInvocationID is empty; for asynchronous calls it carries the spawned
+// invocation ID so callers never need to parse Result.Output.
+type RunResult struct {
+	Result            ai.ToolResult
+	AsyncInvocationID string
+}
+
+// IsAsync reports whether the tool call was dispatched asynchronously.
+func (r RunResult) IsAsync() bool {
+	return r.AsyncInvocationID != ""
+}
+
 // Executor dispatches model tool calls against the registry. Every call
-// yields an ai.ToolResult: synchronously from the tool itself, or — when
-// the call sets the AsyncParam argument — a placeholder carrying the
-// invocation ID while the tool runs in the background and its outcome is
-// published as an EventCompleted event. Safe for concurrent use.
+// yields a RunResult carrying the ai.ToolResult: synchronously from the tool
+// itself, or — when the call sets the AsyncParam argument — a placeholder and
+// structured AsyncInvocationID while the tool runs in the background and its
+// outcome is published as an EventCompleted event. Safe for concurrent use.
 type Executor struct {
-	b        *bus.Bus
-	tenantID string
-	agentID  string
+	b            *bus.Bus
+	tenantID     string
+	agentID      string
+	callsCounter metric.Int64Counter
+	callDuration metric.Float64Histogram
+	closeOnce    sync.Once
 
 	mu         sync.Mutex
+	workspace  string
 	mode       ApprovalMode
 	pending    map[string]*pendingApproval
 	remembered map[string]bool
@@ -76,23 +87,87 @@ func NewExecutor(b *bus.Bus, tenantID, agentID string) *Executor {
 	if b == nil || agentID == "" {
 		panic("tools: NewExecutor: bus must be non-nil and agentID non-empty")
 	}
+	meter := otel.Meter("anyagent/tools")
+	callsCounter, _ := meter.Int64Counter("anyagent.tool.calls", metric.WithDescription("Total tool executions"))
+	callDuration, _ := meter.Float64Histogram("anyagent.tool.duration", metric.WithUnit("s"), metric.WithDescription("Tool execution duration"))
 	return &Executor{
-		b:          b,
-		tenantID:   tenantID,
-		agentID:    agentID,
-		mode:       ApprovalYolo,
-		pending:    map[string]*pendingApproval{},
-		remembered: map[string]bool{},
+		b:            b,
+		tenantID:     tenantID,
+		agentID:      agentID,
+		callsCounter: callsCounter,
+		callDuration: callDuration,
+		mode:         ApprovalYolo,
+		pending:      map[string]*pendingApproval{},
+		remembered:   map[string]bool{},
 	}
 }
 
-// Run dispatches one model tool call and always returns the ToolResult
-// to feed back to the model — validation and execution failures are
+// Close discards manifests stored for this executor's session. Idempotent.
+func (e *Executor) Close() error {
+	e.closeOnce.Do(func() {
+		DeleteSessionManifests(e.b, e.agentID)
+	})
+	return nil
+}
+
+// SetWorkspace configures the default workspace directory attached to tool
+// execution scopes. Safe for concurrent use.
+func (e *Executor) SetWorkspace(dir string) {
+	e.mu.Lock()
+	e.workspace = dir
+	e.mu.Unlock()
+}
+
+func (e *Executor) toolContext(ctx context.Context) context.Context {
+	e.mu.Lock()
+	ws := e.workspace
+	e.mu.Unlock()
+	if ws == "" {
+		ws = resource.WorkspaceFrom(ctx)
+	}
+	return resource.WithScope(ctx, resource.Scope{
+		TenantID:  e.tenantID,
+		AgentID:   e.agentID,
+		Workspace: ws,
+		Bus:       e.b,
+	})
+}
+
+// Run dispatches one model tool call and always returns a RunResult whose
+// Result feeds back to the model — validation and execution failures are
 // reported in the output text, since every tool_call requires a matching
 // tool_result.
-func (e *Executor) Run(ctx context.Context, call ai.ToolCall) ai.ToolResult {
-	fail := func(err error) ai.ToolResult {
-		return ai.ToolResult{CallID: call.CallID, Output: "error: " + err.Error()}
+func (e *Executor) Run(ctx context.Context, call ai.ToolCall) RunResult {
+	start := time.Now()
+	ctx, span := otel.Tracer("anyagent/tools").Start(ctx, "execute_tool "+call.Name,
+		trace.WithAttributes(
+			attribute.String("gen_ai.operation.name", "execute_tool"),
+			attribute.String("gen_ai.tool.name", call.Name),
+			attribute.String("gen_ai.tool.call.id", call.CallID),
+			attribute.String("anyagent.tenant_id", e.tenantID),
+			attribute.String("anyagent.agent_id", e.agentID),
+		),
+	)
+	async := false
+	status := "ok"
+	defer func() {
+		span.SetAttributes(attribute.Bool("anyagent.tool.async", async))
+		span.End()
+		attrs := metric.WithAttributes(
+			attribute.String("anyagent.tenant_id", e.tenantID),
+			attribute.String("gen_ai.tool.name", call.Name),
+			attribute.Bool("anyagent.tool.async", async),
+			attribute.String("status", status),
+		)
+		e.callsCounter.Add(ctx, 1, attrs)
+		e.callDuration.Record(ctx, time.Since(start).Seconds(), attrs)
+	}()
+
+	fail := func(err error) RunResult {
+		status = "error"
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		return RunResult{Result: ai.ToolResult{CallID: call.CallID, Output: "error: " + err.Error()}}
 	}
 	ent, ok := lookupEntry(e.tenantID, call.Name)
 	if !ok {
@@ -112,7 +187,7 @@ func (e *Executor) Run(ctx context.Context, call ai.ToolCall) ai.ToolResult {
 	if err := ent.schema.Validate(args); err != nil {
 		return fail(fmt.Errorf("tools: %s: invalid arguments: %w", call.Name, err))
 	}
-	async, _ := args[AsyncParam].(bool)
+	async, _ = args[AsyncParam].(bool)
 	delete(args, AsyncParam)
 	toolArgs, err := json.Marshal(args)
 	if err != nil {
@@ -121,31 +196,61 @@ func (e *Executor) Run(ctx context.Context, call ai.ToolCall) ai.ToolResult {
 	if err := e.awaitApproval(ctx, call, ent.perm); err != nil {
 		return fail(err)
 	}
-	toolCtx := resource.WithAgentID(bus.WithBus(ctx, e.b), e.agentID)
+	toolCtx := e.toolContext(ctx)
 	if !async {
 		out, err := ent.tool.Execute(toolCtx, string(toolArgs))
 		if err != nil {
+			e.emitRawToolPayload(ctx, rawToolPayload{
+				CallID:    call.CallID,
+				Tool:      call.Name,
+				Arguments: string(toolArgs),
+				Output:    err.Error(),
+				Failed:    true,
+			})
 			return fail(err)
 		}
-		return ai.ToolResult{CallID: call.CallID, Output: truncateOutput(call.CallID, call.Name, out)}
+		span.SetAttributes(attribute.Int("anyagent.tool.output_bytes", len(out)))
+		e.emitRawToolPayload(ctx, rawToolPayload{
+			CallID:    call.CallID,
+			Tool:      call.Name,
+			Arguments: string(toolArgs),
+			Output:    out,
+		})
+		return RunResult{Result: ai.ToolResult{CallID: call.CallID, Output: truncateOutput(toolCtx, call.CallID, call.Name, out)}}
 	}
 	id := newInvocationID()
-	StoreManifest(Manifest{
+	span.SetAttributes(attribute.String("anyagent.tool.invocation_id", id))
+	StoreManifestContext(toolCtx, Manifest{
 		ID:           id,
 		CallID:       call.CallID,
 		InvocationID: id,
 		Tool:         call.Name,
 		Status:       ManifestRunning,
 	})
-	go e.run(id, call, ent.tool, string(toolArgs), ctx)
-	return ai.ToolResult{
-		CallID: call.CallID,
-		Output: AsyncPlaceholderOutput(id),
+	go e.runAsync(id, call, ent.tool, string(toolArgs), toolCtx)
+	return RunResult{
+		Result: ai.ToolResult{
+			CallID: call.CallID,
+			Output: AsyncPlaceholderOutput(id),
+		},
+		AsyncInvocationID: id,
 	}
 }
 
-func (e *Executor) run(invocationID string, call ai.ToolCall, t Tool, args string, parentCtx context.Context) {
-	bgCtx := resource.WithAgentID(bus.WithBus(context.WithoutCancel(parentCtx), e.b), e.agentID)
+func (e *Executor) runAsync(invocationID string, call ai.ToolCall, t Tool, args string, parentCtx context.Context) {
+	bgCtx := context.WithoutCancel(parentCtx)
+	bgCtx, span := otel.Tracer("anyagent/tools").Start(bgCtx, "execute_tool.async "+call.Name,
+		trace.WithAttributes(
+			attribute.String("gen_ai.operation.name", "execute_tool"),
+			attribute.String("gen_ai.tool.name", call.Name),
+			attribute.String("gen_ai.tool.call.id", call.CallID),
+			attribute.String("anyagent.tool.invocation_id", invocationID),
+			attribute.String("anyagent.tenant_id", e.tenantID),
+			attribute.String("anyagent.agent_id", e.agentID),
+		),
+	)
+	defer span.End()
+
 	out, err := t.Execute(bgCtx, args)
 	c := Completed{InvocationID: invocationID, CallID: call.CallID, Name: call.Name, Output: out}
 	status := ManifestCompleted
@@ -153,9 +258,21 @@ func (e *Executor) run(invocationID string, call ai.ToolCall, t Tool, args strin
 		c.Failed = true
 		c.Output = err.Error()
 		status = ManifestFailed
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 	}
 	rawOut := c.Output
-	StoreManifest(Manifest{
+	span.SetAttributes(attribute.Int("anyagent.tool.output_bytes", len(rawOut)))
+	e.emitRawToolPayload(bgCtx, rawToolPayload{
+		CallID:       call.CallID,
+		InvocationID: invocationID,
+		Tool:         call.Name,
+		Arguments:    args,
+		Output:       rawOut,
+		Async:        true,
+		Failed:       c.Failed,
+	})
+	StoreManifestContext(bgCtx, Manifest{
 		ID:           invocationID,
 		CallID:       call.CallID,
 		InvocationID: invocationID,
@@ -165,43 +282,70 @@ func (e *Executor) run(invocationID string, call ai.ToolCall, t Tool, args strin
 		Truncated:    len(rawOut) > OutputViewLimit,
 		Output:       rawOut,
 	})
-	c.Output = truncateOutput(call.CallID, call.Name, rawOut)
-	if _, err := bus.Publish(e.b, context.Background(), EventCompleted, e.agentID, c); err != nil {
+	c.Output = truncateOutput(bgCtx, call.CallID, call.Name, rawOut)
+	if _, err := bus.Publish(bgCtx, e.b, EventCompleted, e.agentID, c); err != nil {
 		logs.Error("tools: completion event not published",
-			zap.String("agent", e.agentID), zap.String("invocation", invocationID), zap.Error(err))
+			logs.TraceField(bgCtx), zap.String("agent", e.agentID), zap.String("invocation", invocationID), zap.Error(err))
 	}
 }
 
-// AsyncPlaceholderOutput is the ToolResult output returned immediately for
-// an asynchronous invocation; the outcome arrives later as a notification
-// message. AsyncPlaceholderInvocation parses it back, so the placeholder
-// format has exactly one producer and one consumer.
 func AsyncPlaceholderOutput(invocationID string) string {
 	return fmt.Sprintf("async invocation %s accepted; the result will arrive as a notification message", invocationID)
 }
 
-// AsyncPlaceholderInvocation reports whether out is an async placeholder
-// and extracts its invocation ID.
-func AsyncPlaceholderInvocation(out string) (string, bool) {
-	const prefix = "async invocation "
-	const suffix = " accepted; the result will arrive as a notification message"
-	if !strings.HasPrefix(out, prefix) || !strings.HasSuffix(out, suffix) {
-		return "", false
-	}
-	id := strings.TrimSuffix(strings.TrimPrefix(out, prefix), suffix)
-	if id == "" || strings.ContainsAny(id, " \n") {
-		return "", false
-	}
-	return id, true
+type rawToolPayload struct {
+	CallID       string
+	InvocationID string
+	Tool         string
+	Arguments    string
+	Output       string
+	Async        bool
+	Failed       bool
 }
 
-// newInvocationID returns 8 random bytes as an "inv_"-prefixed hex ID.
-// crypto/rand does not fail on supported platforms; the time-based
-// fallback keeps IDs unique regardless.
-func newInvocationID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		binary.BigEndian.PutUint64(b[:], uint64(time.Now().UnixNano()))
+func (e *Executor) emitRawToolPayload(ctx context.Context, p rawToolPayload) {
+	sev := otellog.SeverityInfo
+	if p.Failed {
+		sev = otellog.SeverityWarn
 	}
-	return "inv_" + hex.EncodeToString(b[:])
+	if !logs.OTelEnabled(ctx, sev) {
+		return
+	}
+	raw, err := json.Marshal(struct {
+		TenantID     string `json:"tenant_id"`
+		AgentID      string `json:"agent_id"`
+		CallID       string `json:"call_id"`
+		InvocationID string `json:"invocation_id,omitempty"`
+		Tool         string `json:"tool"`
+		Async        bool   `json:"async"`
+		Failed       bool   `json:"failed"`
+		Arguments    string `json:"arguments"`
+		Output       string `json:"output"`
+	}{
+		TenantID:     e.tenantID,
+		AgentID:      e.agentID,
+		CallID:       p.CallID,
+		InvocationID: p.InvocationID,
+		Tool:         p.Tool,
+		Async:        p.Async,
+		Failed:       p.Failed,
+		Arguments:    p.Arguments,
+		Output:       p.Output,
+	})
+	if err != nil {
+		return
+	}
+	logs.EmitPayload(ctx, sev, "anyagent.tool.execution", raw,
+		otellog.String("anyagent.log_kind", "raw_tool_payload"),
+		otellog.String("anyagent.tenant_id", e.tenantID),
+		otellog.String("anyagent.agent_id", e.agentID),
+		otellog.String("gen_ai.tool.name", p.Tool),
+		otellog.String("gen_ai.tool.call.id", p.CallID),
+		otellog.Bool("anyagent.tool.async", p.Async),
+		otellog.Bool("anyagent.tool.failed", p.Failed),
+	)
+}
+
+func newInvocationID() string {
+	return "inv_" + bus.NewHexID(8)
 }

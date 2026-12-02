@@ -1,6 +1,6 @@
-# Development stack: etcd (per-tenant config, pkg/config) + PostgreSQL +
+# Development stack: etcd (per-tenant config, pkg/config) + SeaweedFS +
+# Grafana LGTM (OTel Collector + Tempo + Prometheus + Loki + Grafana) +
 # the anyagent HTTP server.
-#
 #   docker compose -f docker-compose.dev.yml up --build
 #
 # Host-facing ports bind to 127.0.0.1 only. Tenant config lives under the
@@ -26,25 +26,8 @@ services:
       timeout: 3s
       retries: 12
 
-  postgres:
-    image: postgres:17-alpine
-    environment:
-      POSTGRES_USER: anyagent
-      POSTGRES_PASSWORD: anyagent
-      POSTGRES_DB: anyagent
-    ports:
-      - "127.0.0.1:15432:5432"
-    volumes:
-      - postgres-data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U anyagent -d anyagent"]
-      interval: 5s
-      timeout: 3s
-      retries: 12
-
-
   seaweedfs:
-    image: chrislusf/seaweedfs:latest
+    image: chrislusf/seaweedfs:4.53
     command: ["server", "-dir=/data", "-filer", "-filer.port=8888"]
     ports:
       - "127.0.0.1:8888:8888"
@@ -56,31 +39,52 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
+
+  otel-lgtm:
+    image: grafana/otel-lgtm:0.41.2
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    environment:
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /otel-lgtm/anyagent-dashboards/anyagent-overview.json
+    volumes:
+      - ./deploy/grafana/dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/anyagent.yaml:ro
+      - ./deploy/grafana/anyagent-overview.json:/otel-lgtm/anyagent-dashboards/anyagent-overview.json:ro
+      - ./deploy/grafana/anyagent-context.json:/otel-lgtm/anyagent-dashboards/anyagent-context.json:ro
+    healthcheck:
+      test: ["CMD", "/otel-lgtm/docker/healthcheck.sh"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
   anyagent:
     build: .
     image: anyagent:dev
     environment:
       ANYAGENT_ADDR: ":8080"
+      ANYAGENT_WEB_ALLOW_INSECURE_NO_AUTH: "1"
       ANYAGENT_ETCD_ENDPOINTS: etcd:2379
       ANYAGENT_ETCD_PREFIX: /anyagent/config
       ANYAGENT_ETCD_INTERVAL: 5s
       ANYAGENT_SEAWEEDFS_FILER_URL: http://seaweedfs:8888
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-lgtm:4318
+      OTEL_SERVICE_NAME: anyagent
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
       etcd:
         condition: service_healthy
-      postgres:
-        condition: service_healthy
       seaweedfs:
         condition: service_healthy
+      otel-lgtm:
+        condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/agents"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
       interval: 5s
       timeout: 3s
       retries: 12
 
 volumes:
   etcd-data:
-  postgres-data:
   seaweedfs-data:

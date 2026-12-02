@@ -1,29 +1,19 @@
-// Package checkpoint subscribes to context-checkpoint events on tenant buses,
-// triggers asynchronous single-flight gVisor `runsc checkpoint` snapshots
-// (--exclude-committed-zero-pages --leave-running), and streams the resulting
-// checkpoint images to SeaweedFS.
 package checkpoint
 
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"sync"
 	"time"
 
 	"go.uber.org/zap"
 
 	"anyagent/pkg/bus"
-	"anyagent/pkg/ctxmgr"
+	"anyagent/pkg/ctxmgr/event"
 	"anyagent/pkg/logs"
+	"anyagent/pkg/telemetry"
 )
 
-// ErrNotFound indicates no persisted checkpoint image exists in storage for
-// the requested tenant or agent.
-var ErrNotFound = errors.New("checkpoint: no stored checkpoint image found")
-
-// Bus domain events emitted after background checkpoint persistence or restore settles.
 const (
 	EventStored        bus.Type = "checkpoint.stored"
 	EventFailed        bus.Type = "checkpoint.failed"
@@ -31,124 +21,32 @@ const (
 	EventRestoreFailed bus.Type = "checkpoint.restore_failed"
 )
 
-// Stored is the payload of EventStored.
-type Stored struct {
-	CheckpointID uint64    `json:"checkpointID"`
-	OpType       string    `json:"opType"`
-	Head         bool      `json:"head"`
-	HasWorkspace bool      `json:"hasWorkspace,omitempty"`
-	HasRootfs    bool      `json:"hasRootfs,omitempty"`
-	ContainerID  string    `json:"containerID"`
-	ImageKey     string    `json:"imageKey"`
-	ImageURL     string    `json:"imageURL"`
-	SizeBytes    int64     `json:"sizeBytes"`
-	CreatedAt    time.Time `json:"createdAt"`
-}
-
-// Failed is the payload of EventFailed.
 type Failed struct {
-	CheckpointID uint64 `json:"checkpointID"`
-	OpType       string `json:"opType"`
-	ContainerID  string `json:"containerID,omitempty"`
-	Error        string `json:"error"`
+	CheckpointID uint64       `json:"checkpointID"`
+	OpType       event.OpType `json:"opType"`
+	ContainerID  string       `json:"containerID,omitempty"`
+	Error        string       `json:"error"`
 }
 
-// Restored is the payload of EventRestored.
-type Restored struct {
-	CheckpointID uint64    `json:"checkpointID"`
-	AgentID      string    `json:"agentID,omitempty"`
-	OpType       string    `json:"opType"`
-	Head         bool      `json:"head"`
-	HasWorkspace bool      `json:"hasWorkspace,omitempty"`
-	HasRootfs    bool      `json:"hasRootfs,omitempty"`
-	ContainerID  string    `json:"containerID"`
-	ImageKey     string    `json:"imageKey"`
-	ImageURL     string    `json:"imageURL"`
-	SizeBytes    int64     `json:"sizeBytes"`
-	RestoredAt   time.Time `json:"restoredAt"`
-}
-
-// RestoreFailed is the payload of EventRestoreFailed.
 type RestoreFailed struct {
 	CheckpointID uint64 `json:"checkpointID,omitempty"`
 	ContainerID  string `json:"containerID,omitempty"`
 	Error        string `json:"error"`
 }
 
-// Dumper creates a local checkpoint image directory for containerID.
-type Dumper interface {
-	Dump(ctx context.Context, containerID string) (imageDir string, cleanup func(), err error)
-}
-
-// Uploader persists a checkpoint image directory to shared distributed storage.
-type Uploader interface {
-	UploadDir(ctx context.Context, meta UploadMeta, imageDir string) (Stored, error)
-}
-
-type SectionUploader interface {
-	UploadSections(ctx context.Context, meta UploadMeta, sections []TarSection) (Stored, error)
-}
-
-type Downloader interface {
-	DownloadLatest(ctx context.Context, tenantID, agentID string) (manifest LatestManifest, imageDir string, cleanup func(), err error)
-}
-
-type Restorer interface {
-	Restore(ctx context.Context, containerID, imageDir string) error
-}
-
-type ContainerResolver func(ctx context.Context, tenantID, agentID string) (string, error)
-
-type Target struct {
-	TenantID            string `json:"tenantID,omitempty"`
-	AgentID             string `json:"agentID,omitempty"`
-	ContainerID         string `json:"containerID,omitempty"`
-	NodeName            string `json:"nodeName,omitempty"`
-	NodeAddr            string `json:"nodeAddr,omitempty"`
-	PodName             string `json:"podName,omitempty"`
-	PodUID              string `json:"podUID,omitempty"`
-	WorkspacePath       string `json:"workspacePath,omitempty"`
-	WorkspaceVolumeName string `json:"workspaceVolumeName,omitempty"`
-	RootfsPath          string `json:"rootfsPath,omitempty"`
-}
-
 type TargetResolver func(ctx context.Context, tenantID, agentID string) (Target, error)
 
-type StagedRestore struct {
-	CheckpointID uint64    `json:"checkpointID"`
-	AgentID      string    `json:"agentID,omitempty"`
-	OpType       string    `json:"opType,omitempty"`
-	Head         bool      `json:"head,omitempty"`
-	HasWorkspace bool      `json:"hasWorkspace,omitempty"`
-	HasRootfs    bool      `json:"hasRootfs,omitempty"`
-	MemoryDir    string    `json:"memoryDir"`
-	WorkspaceDir string    `json:"workspaceDir,omitempty"`
-	RootfsDir    string    `json:"rootfsDir,omitempty"`
-	ImageKey     string    `json:"imageKey"`
-	ImageURL     string    `json:"imageURL"`
-	SizeBytes    int64     `json:"sizeBytes"`
-	StagedAt     time.Time `json:"stagedAt"`
-}
-
-type NodeExecutor interface {
-	CheckpointNode(ctx context.Context, target Target, meta UploadMeta) (Stored, error)
-	RestoreNode(ctx context.Context, target Target) (Restored, bool, error)
-	StageNode(ctx context.Context, target Target, generation uint64) (StagedRestore, bool, error)
-}
-
 type Options struct {
-	Dumper         Dumper
-	Uploader       Uploader
-	Downloader     Downloader
-	Restorer       Restorer
-	Resolver       ContainerResolver
+	Backend        Backend
 	TargetResolver TargetResolver
-	NodeExecutor   NodeExecutor
 	Timeout        time.Duration
 }
+
 type pendingJob struct {
-	agentID string
-	ev      ctxmgr.ContextCheckpointed
+	bus      *bus.Bus
+	agentID  string
+	ev       event.ContextCheckpointed
+	traceCtx map[string]string
 }
 
 type tenantLane struct {
@@ -157,38 +55,30 @@ type tenantLane struct {
 	latestPending *pendingJob
 }
 
-// Service coordinates non-blocking, single-flight-coalesced gVisor checkpoints
-// per tenant sandbox and uploads them to SeaweedFS.
 type Service struct {
-	dumper         Dumper
-	uploader       Uploader
-	downloader     Downloader
-	restorer       Restorer
-	resolver       ContainerResolver
+	backend        Backend
 	targetResolver TargetResolver
-	nodeExec       NodeExecutor
 	timeout        time.Duration
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu    sync.Mutex
-	lanes map[string]*tenantLane
-	buses map[string]*bus.Bus
-	wg    sync.WaitGroup
+	// Lock ordering: always acquire mu before lane.mu.
+	mu          sync.Mutex
+	closed      bool
+	lanes       map[string]*tenantLane
+	buses       map[string]*bus.Bus
+	unsubs      map[string]func()
+	closeUnsubs map[string]func()
+	wg          sync.WaitGroup
 }
 
 func NewService(opts Options) (*Service, error) {
-	if opts.NodeExecutor == nil {
-		if opts.Dumper == nil {
-			return nil, errors.New("checkpoint: Options.Dumper is required")
-		}
-		if opts.Uploader == nil {
-			return nil, errors.New("checkpoint: Options.Uploader is required")
-		}
+	if opts.Backend == nil {
+		return nil, errors.New("checkpoint: Options.Backend is required")
 	}
-	if opts.TargetResolver == nil && opts.Resolver == nil {
-		return nil, errors.New("checkpoint: Options.Resolver or Options.TargetResolver is required")
+	if opts.TargetResolver == nil {
+		return nil, errors.New("checkpoint: Options.TargetResolver is required")
 	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -196,350 +86,318 @@ func NewService(opts Options) (*Service, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
-		dumper:         opts.Dumper,
-		uploader:       opts.Uploader,
-		downloader:     opts.Downloader,
-		restorer:       opts.Restorer,
-		resolver:       opts.Resolver,
+		backend:        opts.Backend,
 		targetResolver: opts.TargetResolver,
-		nodeExec:       opts.NodeExecutor,
 		timeout:        timeout,
 		ctx:            ctx,
 		cancel:         cancel,
 		lanes:          make(map[string]*tenantLane),
 		buses:          make(map[string]*bus.Bus),
+		unsubs:         make(map[string]func()),
+		closeUnsubs:    make(map[string]func()),
 	}, nil
 }
 
-// AttachManager wires Service onto every tenant Bus created by mgr.
 func (s *Service) AttachManager(mgr *bus.Manager) {
 	mgr.OnTenant(func(tenantID string, b *bus.Bus) {
 		s.AttachTenant(tenantID, b)
 	})
-	mgr.OnCloseTenant(func(tenantID string) {
-		s.mu.Lock()
-		delete(s.lanes, tenantID)
-		delete(s.buses, tenantID)
-		s.mu.Unlock()
-	})
+	mgr.OnCloseTenant(s.CloseTenant)
 }
 
-// AttachTenant subscribes to EventContextCheckpointed on b for tenantID.
 func (s *Service) AttachTenant(tenantID string, b *bus.Bus) func() {
+	if b == nil || tenantID == "" {
+		panic("checkpoint: AttachTenant: non-empty tenantID and non-nil bus required")
+	}
 	s.mu.Lock()
-	s.buses[tenantID] = b
-	s.mu.Unlock()
-	unsub := bus.Subscribe[ctxmgr.ContextCheckpointed](b, string(ctxmgr.EventContextCheckpointed),
-		func(_ context.Context, e bus.Event[ctxmgr.ContextCheckpointed]) error {
-			s.schedule(tenantID, b, pendingJob{agentID: e.AgentID, ev: e.Payload})
+	if s.closed {
+		s.mu.Unlock()
+		return func() {}
+	}
+	if s.buses[tenantID] == b {
+		s.mu.Unlock()
+		return func() { s.detachTenant(tenantID, b) }
+	}
+	prevUnsub := s.unsubs[tenantID]
+	prevCloseUnsub := s.closeUnsubs[tenantID]
+	unsub, err := bus.Subscribe[event.ContextCheckpointed](s.ctx, b, event.EventContextCheckpointed,
+		func(ctx context.Context, e bus.Event[event.ContextCheckpointed]) error {
+			s.schedule(tenantID, b, pendingJob{
+				agentID:  e.AgentID,
+				ev:       e.Payload,
+				traceCtx: telemetry.InjectMap(ctx),
+			})
 			return nil
 		})
-	return func() {
-		unsub()
-		s.mu.Lock()
-		if s.buses[tenantID] == b {
-			delete(s.buses, tenantID)
-		}
+	if err != nil {
 		s.mu.Unlock()
+		if !errors.Is(err, bus.ErrClosed) && !errors.Is(err, context.Canceled) {
+			logs.Error("checkpoint: subscribe tenant bus failed",
+				zap.String("tenant", tenantID), zap.Error(err))
+		}
+		return func() {}
+	}
+	s.buses[tenantID] = b
+	s.unsubs[tenantID] = unsub
+	delete(s.closeUnsubs, tenantID)
+	s.mu.Unlock()
+
+	if prevUnsub != nil {
+		prevUnsub()
+	}
+	if prevCloseUnsub != nil {
+		prevCloseUnsub()
+	}
+	unregClose := b.OnClose(func() { s.detachTenant(tenantID, b) })
+	s.mu.Lock()
+	if s.buses[tenantID] == b && !s.closed {
+		s.closeUnsubs[tenantID] = unregClose
+		s.mu.Unlock()
+	} else {
+		s.mu.Unlock()
+		unregClose()
+	}
+	return func() { s.detachTenant(tenantID, b) }
+}
+
+func (s *Service) CloseTenant(tenantID string) {
+	s.detachTenant(tenantID, nil)
+}
+
+func (s *Service) detachTenant(tenantID string, b *bus.Bus) {
+	s.mu.Lock()
+	if b != nil && s.buses[tenantID] != b {
+		s.mu.Unlock()
+		return
+	}
+	unsub := s.unsubs[tenantID]
+	closeUnsub := s.closeUnsubs[tenantID]
+	delete(s.unsubs, tenantID)
+	delete(s.closeUnsubs, tenantID)
+	delete(s.buses, tenantID)
+	if lane, ok := s.lanes[tenantID]; ok {
+		lane.mu.Lock()
+		lane.latestPending = nil
+		if !lane.running {
+			delete(s.lanes, tenantID)
+		}
+		lane.mu.Unlock()
+	}
+	s.mu.Unlock()
+	if unsub != nil {
+		unsub()
+	}
+	if closeUnsub != nil {
+		closeUnsub()
 	}
 }
 
 func (s *Service) schedule(tenantID string, b *bus.Bus, job pendingJob) {
-	if s.ctx.Err() != nil {
+	job.bus = b
+	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
 		return
 	}
-	s.mu.Lock()
 	lane, ok := s.lanes[tenantID]
 	if !ok {
 		lane = &tenantLane{}
 		s.lanes[tenantID] = lane
 	}
-	s.mu.Unlock()
-
 	lane.mu.Lock()
 	if lane.running {
 		cp := job
 		lane.latestPending = &cp
 		lane.mu.Unlock()
+		s.mu.Unlock()
 		return
 	}
 	lane.running = true
 	s.wg.Add(1)
 	lane.mu.Unlock()
+	s.mu.Unlock()
 
-	go s.runLane(tenantID, b, lane, job)
+	go s.runLane(tenantID, lane, job)
 }
 
-func (s *Service) runLane(tenantID string, b *bus.Bus, lane *tenantLane, current pendingJob) {
+func (s *Service) runLane(tenantID string, lane *tenantLane, current pendingJob) {
 	defer s.wg.Done()
 	for {
 		if s.ctx.Err() == nil {
-			s.executeOne(tenantID, b, current)
+			s.executeOne(tenantID, current.bus, current)
 		}
+		s.mu.Lock()
 		lane.mu.Lock()
 		if lane.latestPending == nil || s.ctx.Err() != nil {
 			lane.latestPending = nil
 			lane.running = false
+			if s.lanes[tenantID] == lane {
+				delete(s.lanes, tenantID)
+			}
 			lane.mu.Unlock()
+			s.mu.Unlock()
 			return
 		}
 		current = *lane.latestPending
 		lane.latestPending = nil
 		lane.mu.Unlock()
+		s.mu.Unlock()
 	}
 }
 
 func (s *Service) resolveTarget(ctx context.Context, tenantID, agentID string) (Target, error) {
-	if s.targetResolver != nil {
-		t, err := s.targetResolver(ctx, tenantID, agentID)
-		if err != nil {
-			return Target{}, err
-		}
-		if t.TenantID == "" {
-			t.TenantID = tenantID
-		}
-		if t.AgentID == "" {
-			t.AgentID = agentID
-		}
-		return t, nil
-	}
-	cid, err := s.resolver(ctx, tenantID, agentID)
+	t, err := s.targetResolver(ctx, tenantID, agentID)
 	if err != nil {
 		return Target{}, err
 	}
-	return Target{TenantID: tenantID, AgentID: agentID, ContainerID: cid}, nil
+	if t.TenantID == "" {
+		t.TenantID = tenantID
+	}
+	if t.AgentID == "" {
+		t.AgentID = agentID
+	}
+	return t, nil
 }
 
 func (s *Service) executeOne(tenantID string, b *bus.Bus, job pendingJob) {
-	ctx, cancel := context.WithTimeout(s.ctx, s.timeout)
+	baseCtx := telemetry.ExtractMap(bus.WithCorrelationID(s.ctx, job.ev.CorrelationID), job.traceCtx)
+	ctx, cancel := context.WithTimeout(baseCtx, s.timeout)
 	defer cancel()
 
 	target, err := s.resolveTarget(ctx, tenantID, job.agentID)
 	if err != nil {
-		s.publishFailure(b, job, "", err)
+		s.publishFailure(tenantID, b, job, "", err)
 		return
 	}
-
 	meta := UploadMeta{
 		TenantID:     tenantID,
 		AgentID:      job.agentID,
 		ContainerID:  target.ContainerID,
 		CheckpointID: job.ev.CheckpointID,
-		OpType:       string(job.ev.OpType),
+		OpType:       job.ev.OpType,
 		Head:         job.ev.Head,
 	}
-
-	var stored Stored
-	if s.nodeExec != nil {
-		stored, err = s.nodeExec.CheckpointNode(ctx, target, meta)
-	} else {
-		stored, err = s.dumpAndUploadLocal(ctx, target, meta)
-	}
+	stored, err := s.backend.Checkpoint(ctx, target, meta)
 	if err != nil {
-		s.publishFailure(b, job, target.ContainerID, err)
+		s.publishFailure(tenantID, b, job, target.ContainerID, err)
 		return
 	}
-	if _, pubErr := bus.Publish(b, context.Background(), EventStored, job.agentID, stored); pubErr != nil && !errors.Is(pubErr, bus.ErrClosed) {
+	pubCtx := telemetry.ExtractMap(bus.WithCorrelationID(context.Background(), job.ev.CorrelationID), job.traceCtx)
+	if _, pubErr := bus.Publish(pubCtx, b, EventStored, job.agentID, stored); pubErr != nil && !errors.Is(pubErr, bus.ErrClosed) {
 		logs.Error("checkpoint: publish stored event failed",
+			logs.TraceField(pubCtx),
 			zap.String("tenant", tenantID), zap.String("agent", job.agentID), zap.Error(pubErr))
 	}
 }
 
-func (s *Service) dumpAndUploadLocal(ctx context.Context, target Target, meta UploadMeta) (Stored, error) {
-	imageDir, cleanup, err := s.dumper.Dump(ctx, target.ContainerID)
-	if err != nil {
-		return Stored{}, err
-	}
-	defer cleanup()
-
-	wsDir := existingDir(target.WorkspacePath)
-	rootfsDir := existingDir(target.RootfsPath)
-	if wsDir != "" || rootfsDir != "" {
-		if su, ok := s.uploader.(SectionUploader); ok {
-			sections := []TarSection{{Prefix: "memory", Dir: imageDir}}
-			if wsDir != "" {
-				sections = append(sections, TarSection{Prefix: "workspace", Dir: wsDir})
-				meta.HasWorkspace = true
-			}
-			if rootfsDir != "" {
-				sections = append(sections, TarSection{Prefix: "rootfs", Dir: rootfsDir})
-				meta.HasRootfs = true
-			}
-			return su.UploadSections(ctx, meta, sections)
-		}
-	}
-	return s.uploader.UploadDir(ctx, meta, imageDir)
-}
-
-func existingDir(path string) string {
-	if path == "" {
-		return ""
-	}
-	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
-		return path
-	}
-	return ""
-}
-
-func (s *Service) publishFailure(b *bus.Bus, job pendingJob, containerID string, err error) {
+func (s *Service) publishFailure(tenantID string, b *bus.Bus, job pendingJob, containerID string, err error) {
+	pubCtx := telemetry.ExtractMap(bus.WithCorrelationID(context.Background(), job.ev.CorrelationID), job.traceCtx)
 	logs.Error("checkpoint: async snapshot failed",
+		logs.TraceField(pubCtx),
+		zap.String("tenant", tenantID),
 		zap.String("agent", job.agentID),
 		zap.String("container", containerID),
 		zap.Uint64("checkpoint", job.ev.CheckpointID),
 		zap.Error(err))
-	_, _ = bus.Publish(b, context.Background(), EventFailed, job.agentID, Failed{
+	if _, pubErr := bus.Publish(pubCtx, b, EventFailed, job.agentID, Failed{
 		CheckpointID: job.ev.CheckpointID,
-		OpType:       string(job.ev.OpType),
+		OpType:       job.ev.OpType,
 		ContainerID:  containerID,
 		Error:        err.Error(),
-	})
-}
-
-func (s *Service) RestoreLatest(ctx context.Context, tenantID, agentID, containerID string) (Restored, bool, error) {
-	return s.RestoreTarget(ctx, Target{
-		TenantID:    tenantID,
-		AgentID:     agentID,
-		ContainerID: containerID,
-	})
-}
-
-func (s *Service) RestoreTarget(ctx context.Context, target Target) (Restored, bool, error) {
-	if s.nodeExec == nil && (s.downloader == nil || s.restorer == nil) {
-		return Restored{}, false, errors.New("checkpoint: restore requires NodeExecutor or Downloader and Restorer")
+	}); pubErr != nil && !errors.Is(pubErr, bus.ErrClosed) {
+		logs.Error("checkpoint: publish failed event failed",
+			logs.TraceField(pubCtx),
+			zap.String("tenant", tenantID),
+			zap.String("agent", job.agentID),
+			zap.Error(pubErr))
 	}
+}
+
+func (s *Service) withDefaultTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = s.ctx
 	}
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		ctx, cancel = context.WithTimeout(ctx, s.timeout)
-		defer cancel()
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
 	}
-	if target.ContainerID == "" && (s.targetResolver != nil || s.resolver != nil) {
+	return context.WithTimeout(ctx, s.timeout)
+}
+
+func mergeTarget(dst, src Target) Target {
+	if dst.ContainerID == "" {
+		dst.ContainerID = src.ContainerID
+	}
+	if dst.NodeName == "" {
+		dst.NodeName = src.NodeName
+	}
+	if dst.NodeAddr == "" {
+		dst.NodeAddr = src.NodeAddr
+	}
+	if dst.PodName == "" {
+		dst.PodName = src.PodName
+	}
+	if dst.PodUID == "" {
+		dst.PodUID = src.PodUID
+	}
+	if dst.WorkspacePath == "" {
+		dst.WorkspacePath = src.WorkspacePath
+	}
+	if dst.WorkspaceVolumeName == "" {
+		dst.WorkspaceVolumeName = src.WorkspaceVolumeName
+	}
+	if dst.RootfsPath == "" {
+		dst.RootfsPath = src.RootfsPath
+	}
+	return dst
+}
+
+func (s *Service) RestoreTarget(ctx context.Context, target Target) (Restored, bool, error) {
+	ctx, cancel := s.withDefaultTimeout(ctx)
+	defer cancel()
+
+	if target.ContainerID == "" {
 		resolved, err := s.resolveTarget(ctx, target.TenantID, target.AgentID)
 		if err != nil {
-			s.publishRestoreFailure(target.TenantID, target.AgentID, 0, "", err)
+			s.publishRestoreFailure(ctx, target.TenantID, target.AgentID, 0, "", err)
 			return Restored{}, false, err
 		}
-		if target.ContainerID == "" {
-			target.ContainerID = resolved.ContainerID
-		}
-		if target.NodeName == "" {
-			target.NodeName = resolved.NodeName
-		}
-		if target.NodeAddr == "" {
-			target.NodeAddr = resolved.NodeAddr
-		}
-		if target.PodName == "" {
-			target.PodName = resolved.PodName
-		}
-		if target.PodUID == "" {
-			target.PodUID = resolved.PodUID
-		}
-		if target.WorkspacePath == "" {
-			target.WorkspacePath = resolved.WorkspacePath
-		}
-		if target.RootfsPath == "" {
-			target.RootfsPath = resolved.RootfsPath
-		}
+		target = mergeTarget(target, resolved)
 	}
 
-	var (
-		restored Restored
-		found    bool
-		evAgent  = target.AgentID
-		err      error
-	)
-	if s.nodeExec != nil {
-		restored, found, err = s.nodeExec.RestoreNode(ctx, target)
-		if err != nil {
-			s.publishRestoreFailure(target.TenantID, target.AgentID, restored.CheckpointID, target.ContainerID, err)
-			return Restored{}, false, err
-		}
-		if !found {
-			return Restored{}, false, nil
-		}
-		if evAgent == "" {
-			evAgent = restored.AgentID
-		}
-	} else {
-		manifest, imageDir, cleanup, dlErr := s.downloader.DownloadLatest(ctx, target.TenantID, target.AgentID)
-		if dlErr != nil {
-			if errors.Is(dlErr, ErrNotFound) {
-				return Restored{}, false, nil
-			}
-			s.publishRestoreFailure(target.TenantID, target.AgentID, 0, target.ContainerID, dlErr)
-			return Restored{}, false, dlErr
-		}
-		defer cleanup()
-
-		if wsSrc := existingDir(filepath.Join(imageDir, "workspace")); wsSrc != "" && target.WorkspacePath != "" {
-			if syncErr := SyncDir(ctx, wsSrc, target.WorkspacePath); syncErr != nil {
-				s.publishRestoreFailure(target.TenantID, manifest.AgentID, manifest.CheckpointID, target.ContainerID, syncErr)
-				return Restored{}, false, syncErr
-			}
-		}
-		if rfsSrc := existingDir(filepath.Join(imageDir, "rootfs")); rfsSrc != "" && target.RootfsPath != "" {
-			if syncErr := SyncDir(ctx, rfsSrc, target.RootfsPath); syncErr != nil {
-				s.publishRestoreFailure(target.TenantID, manifest.AgentID, manifest.CheckpointID, target.ContainerID, syncErr)
-				return Restored{}, false, syncErr
-			}
-		}
-		if rErr := s.restorer.Restore(ctx, target.ContainerID, imageDir); rErr != nil {
-			s.publishRestoreFailure(target.TenantID, manifest.AgentID, manifest.CheckpointID, target.ContainerID, rErr)
-			return Restored{}, false, rErr
-		}
-		if evAgent == "" {
-			evAgent = manifest.AgentID
-		}
-		restored = Restored{
-			CheckpointID: manifest.CheckpointID,
-			AgentID:      manifest.AgentID,
-			OpType:       manifest.OpType,
-			Head:         manifest.Head,
-			HasWorkspace: manifest.HasWorkspace,
-			HasRootfs:    manifest.HasRootfs,
-			ContainerID:  target.ContainerID,
-			ImageKey:     manifest.ImageKey,
-			ImageURL:     manifest.ImageURL,
-			SizeBytes:    manifest.SizeBytes,
-			RestoredAt:   time.Now().UTC(),
-		}
+	restored, found, err := s.backend.Restore(ctx, target)
+	if err != nil {
+		s.publishRestoreFailure(ctx, target.TenantID, target.AgentID, restored.CheckpointID, target.ContainerID, err)
+		return Restored{}, false, err
 	}
-
-	if b := s.tenantBus(target.TenantID); b != nil {
-		if _, pubErr := bus.Publish(b, context.Background(), EventRestored, evAgent, restored); pubErr != nil && !errors.Is(pubErr, bus.ErrClosed) {
-			logs.Error("checkpoint: publish restored event failed",
-				zap.String("tenant", target.TenantID), zap.String("agent", evAgent), zap.Error(pubErr))
-		}
+	if !found {
+		return Restored{}, false, nil
 	}
+	evAgent := target.AgentID
+	if evAgent == "" {
+		evAgent = restored.AgentID
+	}
+	s.PublishRestored(ctx, target.TenantID, evAgent, restored)
 	return restored, true, nil
 }
 
 func (s *Service) StageTarget(ctx context.Context, target Target, generation uint64) (StagedRestore, bool, error) {
-	if s.nodeExec == nil {
-		return StagedRestore{}, false, errors.New("checkpoint: StageTarget requires NodeExecutor")
-	}
-	if ctx == nil {
-		ctx = s.ctx
-	}
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		ctx, cancel = context.WithTimeout(ctx, s.timeout)
-		defer cancel()
-	}
-	staged, found, err := s.nodeExec.StageNode(ctx, target, generation)
+	ctx, cancel := s.withDefaultTimeout(ctx)
+	defer cancel()
+
+	staged, found, err := s.backend.Stage(ctx, target, generation)
 	if err != nil {
-		s.publishRestoreFailure(target.TenantID, target.AgentID, staged.CheckpointID, target.ContainerID, err)
+		s.publishRestoreFailure(ctx, target.TenantID, target.AgentID, staged.CheckpointID, target.ContainerID, err)
 		return StagedRestore{}, false, err
 	}
 	return staged, found, nil
 }
 
-func (s *Service) PublishRestored(tenantID, agentID string, restored Restored) {
+func (s *Service) PublishRestored(ctx context.Context, tenantID, agentID string, restored Restored) {
 	if b := s.tenantBus(tenantID); b != nil {
-		if _, pubErr := bus.Publish(b, context.Background(), EventRestored, agentID, restored); pubErr != nil && !errors.Is(pubErr, bus.ErrClosed) {
+		pubCtx := detachedEventContext(ctx)
+		if _, pubErr := bus.Publish(pubCtx, b, EventRestored, agentID, restored); pubErr != nil && !errors.Is(pubErr, bus.ErrClosed) {
 			logs.Error("checkpoint: publish restored event failed",
+				logs.TraceField(pubCtx),
 				zap.String("tenant", tenantID), zap.String("agent", agentID), zap.Error(pubErr))
 		}
 	}
@@ -551,25 +409,63 @@ func (s *Service) tenantBus(tenantID string) *bus.Bus {
 	return s.buses[tenantID]
 }
 
-func (s *Service) publishRestoreFailure(tenantID, agentID string, checkpointID uint64, containerID string, err error) {
+func (s *Service) publishRestoreFailure(ctx context.Context, tenantID, agentID string, checkpointID uint64, containerID string, err error) {
+	pubCtx := detachedEventContext(ctx)
 	logs.Error("checkpoint: restore failed",
+		logs.TraceField(pubCtx),
 		zap.String("tenant", tenantID),
 		zap.String("agent", agentID),
 		zap.String("container", containerID),
 		zap.Uint64("checkpoint", checkpointID),
 		zap.Error(err))
 	if b := s.tenantBus(tenantID); b != nil {
-		_, _ = bus.Publish(b, context.Background(), EventRestoreFailed, agentID, RestoreFailed{
+		if _, pubErr := bus.Publish(pubCtx, b, EventRestoreFailed, agentID, RestoreFailed{
 			CheckpointID: checkpointID,
 			ContainerID:  containerID,
 			Error:        err.Error(),
-		})
+		}); pubErr != nil && !errors.Is(pubErr, bus.ErrClosed) {
+			logs.Error("checkpoint: publish restore_failed event failed",
+				logs.TraceField(pubCtx),
+				zap.String("tenant", tenantID),
+				zap.String("agent", agentID),
+				zap.Error(pubErr))
+		}
 	}
 }
 
-// Close cancels in-flight checkpoints and waits for background workers to exit.
+func detachedEventContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return context.WithoutCancel(ctx)
+}
+
+// Close cancels in-flight checkpoints, unsubscribes all attached tenant buses,
+// and waits for background workers to exit.
 func (s *Service) Close() error {
+	s.mu.Lock()
+	s.closed = true
 	s.cancel()
+	unsubs := make([]func(), 0, len(s.unsubs)+len(s.closeUnsubs))
+	for _, fn := range s.unsubs {
+		if fn != nil {
+			unsubs = append(unsubs, fn)
+		}
+	}
+	for _, fn := range s.closeUnsubs {
+		if fn != nil {
+			unsubs = append(unsubs, fn)
+		}
+	}
+	clear(s.unsubs)
+	clear(s.closeUnsubs)
+	clear(s.buses)
+	clear(s.lanes)
+	s.mu.Unlock()
+
+	for _, fn := range unsubs {
+		fn()
+	}
 	s.wg.Wait()
 	return nil
 }

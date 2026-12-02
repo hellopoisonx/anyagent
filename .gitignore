@@ -9,7 +9,12 @@
 bin/
 dist/
 /anyagent
+/anyagent-worker
+/anyagent-node-agent
 /tui
+.desloppify/
+*.coverprofile
+coverage.txt
 
 # Go workspace
 go.work
@@ -24,9 +29,9 @@ vendor/
 !.env.example
 
 # Logs
-log
+/log
 *.log
-logs/
+/logs/
 
 # Editor and IDE files
 .idea/

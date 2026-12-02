@@ -2,12 +2,11 @@ package meta
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os/exec"
 	"time"
 
 	"anyagent/pkg/ai"
+	"anyagent/pkg/resource"
 	"anyagent/pkg/tools"
 )
 
@@ -27,13 +26,13 @@ type bashArgs struct {
 var bashDefinition = tools.Definition{
 	Tool: ai.Tool{
 		Name: "bash",
-		Description: "Execute a command with bash and return combined stdout+stderr. " +
-			"Non-zero exits are reported in the output as an exit-status line.",
+		Description: "Execute a command on a <type>://<path> execution resource URI (plain cwd defaults to file://, empty defaults to file://.) " +
+			"and return combined stdout+stderr. Non-zero exits are reported in the output as an exit-status line.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"command": str("The bash command to run"),
-				"cwd":     str("Working directory for the command; defaults to the process cwd"),
+				"cwd":     str("Execution target <type>://<path> resource URI or working directory (defaults to file://.)"),
 				"timeout": num("Timeout in seconds; default 60, maximum 3600"),
 			},
 			"required":             []string{"command"},
@@ -62,24 +61,22 @@ func (bashTool) Execute(ctx context.Context, args string) (string, error) {
 			timeout = bashMaxTimeout
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, "bash", "-c", a.Command)
-	cmd.Dir = a.Cwd
-	out, err := cmd.CombinedOutput()
-	if ctx.Err() == context.DeadlineExceeded {
-		return "", fmt.Errorf("bash: timed out after %s", timeout)
+	target := a.Cwd
+	if target == "" {
+		target = "."
 	}
-	output := truncate(string(out), maxBashOutput)
+	link, err := resource.Normalize(target, resource.TypeFile)
 	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return output + fmt.Sprintf("\n(exit status %d)", exitErr.ExitCode()), nil
-		}
-		return output, fmt.Errorf("bash: %w", err)
+		return "", fmt.Errorf("bash %s: %w", target, err)
 	}
-	return output, nil
+	res, err := resource.ExecLink(ctx, link, resource.ExecRequest{
+		Command: a.Command,
+		Timeout: timeout,
+	})
+	if err != nil {
+		return "", fmt.Errorf("bash: %w", err)
+	}
+	return truncate(res.Content, maxBashOutput), nil
 }
 
 func init() { tools.Register(bashTool{}) }

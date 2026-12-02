@@ -12,133 +12,32 @@ import (
 
 	"anyagent/pkg/ai"
 	"anyagent/pkg/bus"
-	"anyagent/pkg/ctxmgr"
 	"anyagent/pkg/resource"
 	"anyagent/pkg/resource/builtin"
-	"anyagent/pkg/tools"
-	_ "anyagent/pkg/tools/meta"
 )
+
+func resolve(ctx context.Context, raw string) (resource.Result, error) {
+	link, err := resource.Parse(raw)
+	if err != nil {
+		return resource.Result{}, err
+	}
+	return resource.ResolveLink(ctx, link)
+}
+
+func writeLink(ctx context.Context, raw, content string) (resource.Result, error) {
+	link, err := resource.Parse(raw)
+	if err != nil {
+		return resource.Result{}, err
+	}
+	return resource.WriteLink(ctx, link, content)
+}
 
 func TestBuiltinsRegistered(t *testing.T) {
 	got := resource.Types()
-	for _, want := range []string{builtin.TypeAgent, builtin.TypeFile, builtin.TypeManifest, builtin.TypeTime} {
+	for _, want := range []string{resource.TypeAgent, resource.TypeFile, resource.TypeTime} {
 		if !slices.Contains(got, want) {
 			t.Errorf("resource.Types() = %v, missing %q", got, want)
 		}
-	}
-}
-
-type blockingTool struct {
-	name    string
-	started chan struct{}
-	release chan struct{}
-}
-
-func (b blockingTool) Definition() tools.Definition {
-	return tools.Definition{
-		Tool: ai.Tool{
-			Name:        b.name,
-			Description: "test async manifest tool",
-			Parameters: map[string]any{
-				"type":                 "object",
-				"properties":           map[string]any{},
-				"additionalProperties": false,
-			},
-		},
-		Visibility: tools.VisibilityPreinstalled,
-		Enabled:    true,
-	}
-}
-
-func (b blockingTool) Execute(ctx context.Context, _ string) (string, error) {
-	close(b.started)
-	<-b.release
-	return "ws=" + resource.WorkspaceFrom(ctx), nil
-}
-
-func TestManifestResolver(t *testing.T) {
-	tools.StoreManifest(tools.Manifest{
-		ID:        "res_call_1",
-		CallID:    "res_call_1",
-		Tool:      "bash",
-		Status:    tools.ManifestCompleted,
-		Truncated: true,
-		Output:    "0123456789abcdef",
-	})
-
-	link := resource.Format(builtin.TypeManifest, "res_call_1")
-	res, err := resource.Resolve(context.Background(), link)
-	if err != nil {
-		t.Fatalf("Resolve(%q) error = %v", link, err)
-	}
-	if res.Content != "0123456789abcdef" || res.Meta["tool"] != "bash" || res.Meta["truncated"] != true {
-		t.Fatalf("Resolve(%q) = %+v", link, res)
-	}
-
-	paged, err := resource.Resolve(context.Background(), link+"?offset=4&limit=6")
-	if err != nil {
-		t.Fatalf("paged Resolve error = %v", err)
-	}
-	if paged.Content != "456789" || paged.Meta["remaining"] != 6 {
-		t.Errorf("paged = %+v, want content 456789 with remaining 6", paged)
-	}
-
-	emptySlice, err := resource.Resolve(context.Background(), link+"?offset=4&limit=0")
-	if err != nil || emptySlice.Content != "" {
-		t.Errorf("zero-limit Resolve = (%+v, %v), want empty content", emptySlice, err)
-	}
-
-	if _, err := resource.Resolve(context.Background(), "manifest://does_not_exist"); !errors.Is(err, resource.ErrNotFound) {
-		t.Errorf("missing manifest err = %v, want ErrNotFound", err)
-	}
-	if _, err := resource.Write(context.Background(), link, "x"); !errors.Is(err, resource.ErrReadOnly) {
-		t.Errorf("Write manifest err = %v, want ErrReadOnly", err)
-	}
-
-	b := bus.New()
-	defer b.Close()
-	bt := blockingTool{
-		name:    "test_async_manifest_tool",
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	tools.Register(bt)
-	ex := tools.NewExecutor(b, "", "ag-manifest")
-
-	doneCh := make(chan tools.Completed, 1)
-	bus.Subscribe(b, string(tools.EventCompleted), func(_ context.Context, e bus.Event[tools.Completed]) error {
-		doneCh <- e.Payload
-		return nil
-	})
-
-	runCtx, cancel := context.WithCancel(resource.WithWorkspace(context.Background(), "/tmp/ws-async"))
-	placeholder := ex.Run(runCtx, ai.ToolCall{
-		CallID:    "c_async_m",
-		Name:      bt.name,
-		Arguments: `{"async": true}`,
-	})
-	cancel()
-	invID, ok := tools.AsyncPlaceholderInvocation(placeholder.Output)
-	if !ok {
-		t.Fatalf("expected async placeholder, got %q", placeholder.Output)
-	}
-	<-bt.started
-
-	running, err := resource.Resolve(context.Background(), resource.Format(builtin.TypeManifest, invID))
-	if err != nil || running.Meta["status"] != tools.ManifestRunning {
-		t.Fatalf("running manifest = (%+v, %v), want status=%q", running, err, tools.ManifestRunning)
-	}
-
-	close(bt.release)
-	select {
-	case <-doneCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("async tool did not complete in 2s")
-	}
-
-	finished, err := resource.Resolve(context.Background(), resource.Format(builtin.TypeManifest, invID))
-	if err != nil || finished.Meta["status"] != tools.ManifestCompleted || finished.Content != "ws=/tmp/ws-async" {
-		t.Fatalf("finished manifest = (%+v, %v), want completed ws=/tmp/ws-async", finished, err)
 	}
 }
 
@@ -155,10 +54,10 @@ func TestFileResolver(t *testing.T) {
 
 	ctx := resource.WithWorkspace(context.Background(), dir)
 
-	if _, err := resource.Write(ctx, "file://sub/note.txt", "line1\nline2\nline3\nline4"); err != nil {
+	if _, err := writeLink(ctx, "file://sub/note.txt", "line1\nline2\nline3\nline4"); err != nil {
 		t.Fatalf("Write file:// error = %v", err)
 	}
-	res, err := resource.Resolve(ctx, "file://sub/note.txt?offset=2&limit=2")
+	res, err := resolve(ctx, "file://sub/note.txt?offset=2&limit=2")
 	if err != nil {
 		t.Fatalf("Resolve file:// error = %v", err)
 	}
@@ -167,17 +66,17 @@ func TestFileResolver(t *testing.T) {
 	}
 
 	absLink := "file://" + filepath.Join(dir, "sub", "note.txt")
-	absRes, err := resource.Resolve(ctx, absLink)
+	absRes, err := resolve(ctx, absLink)
 	if err != nil || !strings.Contains(absRes.Content, "line1") {
 		t.Fatalf("Resolve abs inside workspace = (%+v, %v)", absRes, err)
 	}
 
-	dirRes, err := resource.Resolve(ctx, "file://sub")
+	dirRes, err := resolve(ctx, "file://sub")
 	if err != nil || dirRes.Content != "note.txt" || dirRes.Meta["kind"] != "dir" {
 		t.Errorf("Resolve dir = (%+v, %v)", dirRes, err)
 	}
 
-	recRes, err := resource.Resolve(ctx, "file://.?recursive=true&depth=2")
+	recRes, err := resolve(ctx, "file://.?recursive=true&depth=2")
 	if err != nil || !strings.Contains(recRes.Content, filepath.Join("sub", "note.txt")) {
 		t.Errorf("Resolve recursive = (%+v, %v)", recRes, err)
 	}
@@ -187,36 +86,90 @@ func TestFileResolver(t *testing.T) {
 		"file://" + outsideFile,
 		"file://leak.txt",
 	} {
-		if _, err := resource.Resolve(ctx, bad); !errors.Is(err, resource.ErrInvalidLink) {
+		if _, err := resolve(ctx, bad); !errors.Is(err, resource.ErrInvalidLink) {
 			t.Errorf("workspace escape %q err = %v, want ErrInvalidLink", bad, err)
 		}
 	}
-	if _, err := resource.Resolve(ctx, "file://missing.txt"); !errors.Is(err, resource.ErrNotFound) {
+	if _, err := resolve(ctx, "file://missing.txt"); !errors.Is(err, resource.ErrNotFound) {
 		t.Errorf("missing file err = %v, want ErrNotFound", err)
 	}
 }
 
-func TestAgentResolverAndTrackIntegration(t *testing.T) {
-	if _, err := resource.Write(context.Background(), "agent://agt-2", "hi"); !errors.Is(err, resource.ErrUnavailable) {
+func TestFileGrepAndGlobSkipEscapingSymlinks(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+	secretPath := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secretPath, []byte("TOP_SECRET_TOKEN\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "safe.txt"), []byte("SAFE_TOKEN\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretPath, filepath.Join(ws, "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "missing.txt"), filepath.Join(ws, "dangling.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := resource.WithWorkspace(context.Background(), ws)
+
+	rootLink, err := resource.Parse("file://.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grepRes, err := resource.GrepLink(ctx, rootLink, resource.GrepRequest{Pattern: "TOKEN"})
+	if err != nil {
+		t.Fatalf("GrepLink(file://.) error = %v", err)
+	}
+	if strings.Contains(grepRes.Content, "TOP_SECRET_TOKEN") || strings.Contains(grepRes.Content, "leak.txt") {
+		t.Fatalf("Grep leaked outside symlink target:\n%s", grepRes.Content)
+	}
+	if !strings.Contains(grepRes.Content, "SAFE_TOKEN") {
+		t.Fatalf("Grep missed in-workspace file:\n%s", grepRes.Content)
+	}
+
+	leakLink, err := resource.Parse("file://leak.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resource.GrepLink(ctx, leakLink, resource.GrepRequest{Pattern: "TOKEN"}); !errors.Is(err, resource.ErrInvalidLink) {
+		t.Errorf("direct Grep on escaping symlink err = %v, want ErrInvalidLink", err)
+	}
+
+	globRes, err := resource.GlobLink(ctx, rootLink, resource.GlobRequest{Pattern: "*.txt"})
+	if err != nil {
+		t.Fatalf("GlobLink(file://.) error = %v", err)
+	}
+	if strings.Contains(globRes.Content, "leak.txt") || strings.Contains(globRes.Content, "dangling.txt") {
+		t.Errorf("Glob included escaping/dangling symlinks:\n%s", globRes.Content)
+	}
+	if globRes.Content != "safe.txt" {
+		t.Errorf("Glob content = %q, want safe.txt", globRes.Content)
+	}
+}
+
+func TestAgentResolver(t *testing.T) {
+	if _, err := writeLink(context.Background(), "agent://agt-2", "hi"); !errors.Is(err, resource.ErrUnavailable) {
 		t.Fatalf("Write without bus err = %v, want ErrUnavailable", err)
 	}
 
 	b := bus.New()
 	defer b.Close()
 
-	tr := ctxmgr.NewTrack(b, "agt-2")
-
-	received := make(chan bus.Event[builtin.AgentMessage], 2)
-	bus.Subscribe(b, string(builtin.EventAgentMessage), func(_ context.Context, e bus.Event[builtin.AgentMessage]) error {
+	received := make(chan bus.Event[resource.AgentMessage], 2)
+	if _, err := bus.Subscribe(context.Background(), b, string(resource.EventAgentMessage), func(_ context.Context, e bus.Event[resource.AgentMessage]) error {
 		received <- e
 		return nil
-	})
+	}); err != nil {
+		t.Fatalf("bus.Subscribe error = %v", err)
+	}
 
-	ctx := resource.WithAgentID(bus.WithBus(context.Background(), b), "agt-1")
-	if _, err := resource.Write(ctx, "agent://agt-2/review", "check diff"); err != nil {
+	ctx := resource.WithAgentID(resource.WithBus(context.Background(), b), "agt-1")
+	if _, err := writeLink(ctx, "agent://agt-2/review", "check diff"); err != nil {
 		t.Fatalf("Write agent:// error = %v", err)
 	}
-	if _, err := resource.Write(ctx, "agent://agt-2/ping", "alive?"); err != nil {
+	if _, err := writeLink(ctx, "agent://agt-2/ping", "alive?"); err != nil {
 		t.Fatalf("Write second agent:// error = %v", err)
 	}
 
@@ -225,22 +178,14 @@ func TestAgentResolverAndTrackIntegration(t *testing.T) {
 		if ev.Seq == 0 || ev.AgentID != "agt-2" || ev.Payload.From != "agt-1" || ev.Payload.Topic != "review" || ev.Payload.Content != "check diff" {
 			t.Errorf("bus event = %+v", ev)
 		}
+		if msg := ev.Payload.Message(); msg.Role != ai.RoleNotification || !strings.Contains(msg.Content, "check diff") {
+			t.Errorf("AgentMessage.Message() = %+v", msg)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("agent message event not received on bus")
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for len(tr.Path()) < 2 {
-		if time.Now().After(deadline) {
-			t.Fatalf("ctxmgr Track received %d messages, want 2", len(tr.Path()))
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	if tr.PendingNotifications() != 2 {
-		t.Errorf("PendingNotifications = %d, want 2", tr.PendingNotifications())
-	}
-
-	res, err := resource.Resolve(ctx, "agent://agt-2/review")
+	res, err := resolve(ctx, "agent://agt-2/review")
 	if err != nil {
 		t.Fatalf("Resolve agent:// error = %v", err)
 	}
@@ -248,33 +193,128 @@ func TestAgentResolverAndTrackIntegration(t *testing.T) {
 		t.Errorf("filtered Resolve = %+v", res)
 	}
 
-	allRes, err := resource.Resolve(ctx, "agent://agt-2?limit=1")
+	allRes, err := resolve(ctx, "agent://agt-2?limit=1")
 	if err != nil || allRes.Meta["count"] != 1 || !strings.Contains(allRes.Content, "alive?") {
 		t.Errorf("limited Resolve = (%+v, %v)", allRes, err)
 	}
+
+	emptyLink, err := resource.Parse("agent://agt-empty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyGrep, err := resource.GrepLink(ctx, emptyLink, resource.GrepRequest{Pattern: "anything"})
+	if err != nil || emptyGrep.Content != "(no matches)" || emptyGrep.Meta["matches"] != 0 {
+		t.Errorf("empty agent Grep = (%+v, %v), want (no matches) with matches=0", emptyGrep, err)
+	}
+}
+
+func TestAgentMailboxObservesDirectBusPublish(t *testing.T) {
+	b := bus.New()
+	defer b.Close()
+
+	detach, err := builtin.AttachMailbox(b)
+	if err != nil {
+		t.Fatalf("AttachMailbox error = %v", err)
+	}
+	defer detach()
+
+	ctx := resource.WithScope(context.Background(), resource.Scope{
+		AgentID: "agt-reader",
+		Bus:     b,
+	})
+	seq, err := bus.Publish(ctx, b, resource.EventAgentMessage, "agt-direct", resource.AgentMessage{
+		From:    "remote-worker",
+		To:      "agt-direct",
+		Topic:   "sync",
+		Content: "delivered over bus",
+	})
+	if err != nil {
+		t.Fatalf("bus.Publish error = %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		res, err := resolve(ctx, "agent://agt-direct/sync")
+		if err != nil {
+			t.Fatalf("Resolve agent:// error = %v", err)
+		}
+		if res.Meta["count"] == 1 && strings.Contains(res.Content, "delivered over bus") && strings.Contains(res.Content, "remote-worker") {
+			entries, ok := res.Meta["messages"].([]builtin.MailboxEntry)
+			if !ok || len(entries) != 1 || entries[0].Seq != seq {
+				t.Fatalf("messages meta = %#v, want seq=%d", res.Meta["messages"], seq)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("direct bus.Publish not observed by agent:// Resolve: %+v", res)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Auto-attachment via first Resolve also observes subsequent direct publishes.
+	detach()
+	detach() // idempotent
+
+	if _, err := resolve(ctx, "agent://agt-auto"); err != nil {
+		t.Fatalf("initial auto-attach Resolve error = %v", err)
+	}
+	if _, err := bus.Publish(ctx, b, resource.EventAgentMessage, "agt-auto", resource.AgentMessage{
+		From:    "peer",
+		To:      "agt-auto",
+		Content: "after auto-attach",
+	}); err != nil {
+		t.Fatalf("bus.Publish auto-attach error = %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		res, err := resolve(ctx, "agent://agt-auto")
+		if err != nil {
+			t.Fatalf("Resolve agt-auto error = %v", err)
+		}
+		if res.Meta["count"] == 1 && strings.Contains(res.Content, "after auto-attach") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("auto-attached mailbox did not observe direct publish: %+v", res)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+type readOnlyStubResolver struct{ typ string }
+
+func (r readOnlyStubResolver) Type() string { return r.typ }
+func (r readOnlyStubResolver) Resolve(_ context.Context, link resource.Link) (resource.Result, error) {
+	return resource.Result{Link: link}, nil
 }
 
 func TestTimeResolver(t *testing.T) {
-	specRes, err := resource.Resolve(context.Background(), "time://2026-11-27T12:00:00Z/agent://agt-2?topic=check")
+	specRes, err := resolve(context.Background(), "time://2026-11-27T12:00:00Z/agent://agt-2?topic=check")
 	if err != nil {
 		t.Fatalf("Resolve time spec error = %v", err)
 	}
 	if specRes.Meta["target"] != "agent://agt-2?topic=check" {
 		t.Errorf("spec meta = %+v", specRes.Meta)
 	}
+	if _, err := resolve(context.Background(), "time://delivery/dlv_missing"); !errors.Is(err, resource.ErrUnavailable) {
+		t.Errorf("Resolve delivery without scheduler/bus err = %v, want ErrUnavailable", err)
+	}
+	if _, err := writeLink(context.Background(), "time://+10ms/agent://agt-dst", "no-bus"); !errors.Is(err, resource.ErrUnavailable) {
+		t.Errorf("Write time:// without scheduler/bus err = %v, want ErrUnavailable", err)
+	}
 
 	b := bus.New()
-	tr := ctxmgr.NewTrack(b, "agt-src")
+	ctx := resource.WithAgentID(resource.WithBus(context.Background(), b), "agt-src")
 
-	ctx := resource.WithAgentID(bus.WithBus(context.Background(), b), "agt-src")
-
-	agentCh := make(chan builtin.AgentMessage, 1)
-	bus.Subscribe(b, string(builtin.EventAgentMessage), func(_ context.Context, e bus.Event[builtin.AgentMessage]) error {
+	agentCh := make(chan resource.AgentMessage, 1)
+	if _, err := bus.Subscribe(context.Background(), b, string(resource.EventAgentMessage), func(_ context.Context, e bus.Event[resource.AgentMessage]) error {
 		agentCh <- e.Payload
 		return nil
-	})
+	}); err != nil {
+		t.Fatalf("bus.Subscribe agent error = %v", err)
+	}
 
-	scheduled, err := resource.Write(ctx, "time://+20ms/agent://agt-dst?topic=remind", "run tests")
+	scheduled, err := writeLink(ctx, "time://+20ms/agent://agt-dst?topic=remind", "run tests")
 	if err != nil {
 		t.Fatalf("Write time:// error = %v", err)
 	}
@@ -295,7 +335,7 @@ func TestTimeResolver(t *testing.T) {
 	slashHandle := "time:///" + strings.TrimPrefix(handle, "time://")
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		status, err := resource.Resolve(ctx, slashHandle)
+		status, err := resolve(ctx, slashHandle)
 		if err != nil {
 			t.Fatalf("Resolve handle error = %v", err)
 		}
@@ -308,12 +348,14 @@ func TestTimeResolver(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	timeCh := make(chan builtin.TimeDelivered, 1)
-	bus.Subscribe(b, string(builtin.EventTimeDelivered), func(_ context.Context, e bus.Event[builtin.TimeDelivered]) error {
+	timeCh := make(chan resource.TimeDelivered, 1)
+	if _, err := bus.Subscribe(context.Background(), b, string(resource.EventTimeDelivered), func(_ context.Context, e bus.Event[resource.TimeDelivered]) error {
 		timeCh <- e.Payload
 		return nil
-	})
-	if _, err := resource.Write(ctx, "time://after/15ms", "self-tick"); err != nil {
+	}); err != nil {
+		t.Fatalf("bus.Subscribe time error = %v", err)
+	}
+	if _, err := writeLink(ctx, "time://after/15ms", "self-tick"); err != nil {
 		t.Fatalf("Write bus-only time:// error = %v", err)
 	}
 	select {
@@ -321,22 +363,17 @@ func TestTimeResolver(t *testing.T) {
 		if td.Content != "self-tick" {
 			t.Errorf("TimeDelivered = %+v", td)
 		}
+		if msg := td.Message(); msg.Role != ai.RoleNotification || !strings.Contains(msg.Content, "self-tick") {
+			t.Errorf("TimeDelivered.Message() = %+v", msg)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("time.delivered event did not arrive")
-	}
-
-	deadline = time.Now().Add(2 * time.Second)
-	for len(tr.Path()) < 1 {
-		if time.Now().After(deadline) {
-			t.Fatal("time.delivered was not folded into ctxmgr Track")
-		}
-		time.Sleep(2 * time.Millisecond)
 	}
 
 	sched := builtin.NewScheduler()
 	defer sched.Close()
 	schedCtx := builtin.WithScheduler(ctx, sched)
-	longRes, err := resource.Write(schedCtx, "time://+1h?to=agent://agt-dst", "later")
+	longRes, err := writeLink(schedCtx, "time://+1h?to=agent://agt-dst", "later")
 	if err != nil {
 		t.Fatalf("Write long time:// error = %v", err)
 	}
@@ -344,7 +381,7 @@ func TestTimeResolver(t *testing.T) {
 	if !sched.Cancel(id) {
 		t.Fatal("Cancel returned false for pending delivery")
 	}
-	cancelled, err := resource.Resolve(schedCtx, longRes.Link.Raw)
+	cancelled, err := resolve(schedCtx, longRes.Link.Raw)
 	if err != nil || cancelled.Meta["status"] != builtin.DeliveryCancelled {
 		t.Errorf("cancelled status = (%+v, %v)", cancelled, err)
 	}
@@ -352,80 +389,21 @@ func TestTimeResolver(t *testing.T) {
 	if err := b.Close(); err != nil {
 		t.Fatalf("bus Close error = %v", err)
 	}
-	if _, err := resource.Write(ctx, "time://+10ms/agent://agt-dst", "after close"); !errors.Is(err, resource.ErrUnavailable) {
+	if _, err := writeLink(ctx, "time://+10ms/agent://agt-dst", "after close"); !errors.Is(err, resource.ErrUnavailable) {
 		t.Errorf("Write after bus Close err = %v, want ErrUnavailable", err)
 	}
 
-	if _, err := resource.Write(ctx, "time://+5ms/manifest://c1", "x"); !errors.Is(err, resource.ErrReadOnly) {
+	const roScheme = "ro_time_target_test"
+	if _, ok := resource.Lookup(roScheme); !ok {
+		resource.Register(readOnlyStubResolver{typ: roScheme})
+	}
+	if _, err := writeLink(ctx, "time://+5ms/"+roScheme+"://c1", "x"); !errors.Is(err, resource.ErrReadOnly) {
 		t.Errorf("read-only target err = %v, want ErrReadOnly", err)
 	}
-	if _, err := resource.Write(ctx, "time://+5ms/unknown://x", "x"); !errors.Is(err, resource.ErrUnknownType) {
+	if _, err := writeLink(ctx, "time://+5ms/unknown://x", "x"); !errors.Is(err, resource.ErrUnknownType) {
 		t.Errorf("unknown target err = %v, want ErrUnknownType", err)
 	}
-	if _, err := resource.Write(ctx, "time://not-a-time/agent://agt-dst", "x"); !errors.Is(err, resource.ErrInvalidLink) {
+	if _, err := writeLink(ctx, "time://not-a-time/agent://agt-dst", "x"); !errors.Is(err, resource.ErrInvalidLink) {
 		t.Errorf("bad time spec err = %v, want ErrInvalidLink", err)
-	}
-}
-
-func TestMetaToolsResourceLinks(t *testing.T) {
-	b := bus.New()
-	defer b.Close()
-	dir := t.TempDir()
-	ctx := resource.WithWorkspace(context.Background(), dir)
-	ex := tools.NewExecutor(b, "", "agt-tool")
-
-	wFile := ex.Run(ctx, ai.ToolCall{
-		CallID:    "cw1",
-		Name:      "write",
-		Arguments: `{"path": "file://hello.txt", "content": "alpha\nbeta\ngamma"}`,
-	})
-	if strings.HasPrefix(wFile.Output, "error:") {
-		t.Fatalf("write file:// failed: %s", wFile.Output)
-	}
-
-	rFile := ex.Run(ctx, ai.ToolCall{
-		CallID:    "cr1",
-		Name:      "read",
-		Arguments: `{"path": "file://hello.txt", "offset": 2, "limit": 1}`,
-	})
-	if rFile.Output != "beta" {
-		t.Fatalf("read file:// = %q, want %q", rFile.Output, "beta")
-	}
-
-	wAgent := ex.Run(ctx, ai.ToolCall{
-		CallID:    "cw2",
-		Name:      "write",
-		Arguments: `{"path": "agent://agt-peer/sync", "content": "hello peer"}`,
-	})
-	if strings.HasPrefix(wAgent.Output, "error:") {
-		t.Fatalf("write agent:// failed: %s", wAgent.Output)
-	}
-
-	rAgent := ex.Run(ctx, ai.ToolCall{
-		CallID:    "cr2",
-		Name:      "read",
-		Arguments: `{"path": "agent://agt-peer/sync"}`,
-	})
-	if !strings.Contains(rAgent.Output, "hello peer") {
-		t.Fatalf("read agent:// = %q, want message body", rAgent.Output)
-	}
-
-	tools.StoreToolOutput("call_meta_m", "abcdefghij")
-	rManifest := ex.Run(ctx, ai.ToolCall{
-		CallID:    "cr3",
-		Name:      "read",
-		Arguments: `{"path": "manifest://call_meta_m", "offset": 2, "limit": 4}`,
-	})
-	if rManifest.Output != "cdef" {
-		t.Fatalf("read manifest:// = %q, want cdef", rManifest.Output)
-	}
-
-	exp := ex.Run(ctx, ai.ToolCall{
-		CallID:    "ce1",
-		Name:      "expand_tool_result",
-		Arguments: `{"call_id": "manifest://call_meta_m", "offset": 0, "limit": 5}`,
-	})
-	if !strings.Contains(exp.Output, "abcde") {
-		t.Fatalf("expand_tool_result manifest:// = %q, want abcde", exp.Output)
 	}
 }

@@ -1,3 +1,5 @@
+# Prerequisite: create Secret "anyagent-auth" in namespace "anyagent" with keys
+# "web-auth-tokens" (e.g. "<token>=<tenantID>") and "node-agent-token" before applying.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -79,7 +81,7 @@ spec:
     spec:
       containers:
         - name: seaweedfs
-          image: chrislusf/seaweedfs:latest
+          image: chrislusf/seaweedfs:4.53
           args: ["server", "-dir=/data", "-filer", "-filer.port=8888"]
           ports:
             - name: filer
@@ -156,12 +158,22 @@ spec:
               value: "/var/lib/kubelet/pods"
             - name: ANYAGENT_RESTORE_STAGE_DIR
               value: "/var/lib/anyagent/restore"
+            - name: ANYAGENT_NODE_AGENT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: anyagent-auth
+                  key: node-agent-token
           ports:
             - name: http
               containerPort: 9091
-          readinessProbe:
+          livenessProbe:
             httpGet:
               path: /healthz
+              port: 9091
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
               port: 9091
             periodSeconds: 5
           volumeMounts:
@@ -220,6 +232,10 @@ spec:
           env:
             - name: ANYAGENT_ADDR
               value: ":8080"
+            - name: ANYAGENT_LOG_LEVEL
+              value: "info"
+            - name: ANYAGENT_LOG_FORMAT
+              value: "json"
             - name: ANYAGENT_SANDBOX_MODE
               value: "k8s"
             - name: ANYAGENT_K8S_NAMESPACE
@@ -234,9 +250,29 @@ spec:
               value: "http://seaweedfs-filer.anyagent.svc.cluster.local:8888"
             - name: ANYAGENT_NODE_AGENT_PORT
               value: "9091"
+            - name: ANYAGENT_WEB_AUTH_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: anyagent-auth
+                  key: web-auth-tokens
+            - name: ANYAGENT_NODE_AGENT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: anyagent-auth
+                  key: node-agent-token
           ports:
             - name: http
               containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            periodSeconds: 5
 ---
 apiVersion: v1
 kind: Service

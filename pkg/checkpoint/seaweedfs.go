@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"anyagent/pkg/telemetry"
 )
 
 type SeaweedConfig struct {
@@ -23,15 +25,18 @@ type SeaweedConfig struct {
 	HTTPClient *http.Client
 }
 
-// SeaweedUploader streams gVisor checkpoint archives into and out of SeaweedFS Filer.
-type SeaweedUploader struct {
+// SeaweedStore uploads and downloads checkpoint tar.gz archives and manifests
+// against a SeaweedFS Filer HTTP endpoint.
+type SeaweedStore struct {
 	baseURL string
 	prefix  string
 	workDir string
 	client  *http.Client
 }
 
-func NewSeaweedUploader(cfg SeaweedConfig) (*SeaweedUploader, error) {
+var _ Store = (*SeaweedStore)(nil)
+
+func NewSeaweedStore(cfg SeaweedConfig) (*SeaweedStore, error) {
 	base := strings.TrimRight(strings.TrimSpace(cfg.FilerURL), "/")
 	if base == "" {
 		return nil, errors.New("checkpoint: SeaweedConfig.FilerURL is required")
@@ -47,38 +52,12 @@ func NewSeaweedUploader(cfg SeaweedConfig) (*SeaweedUploader, error) {
 	if hc == nil {
 		hc = &http.Client{Timeout: 5 * time.Minute}
 	}
-	return &SeaweedUploader{
+	return &SeaweedStore{
 		baseURL: base,
 		prefix:  prefix,
 		workDir: cfg.WorkDir,
 		client:  hc,
 	}, nil
-}
-
-type UploadMeta struct {
-	TenantID     string
-	AgentID      string
-	ContainerID  string
-	CheckpointID uint64
-	OpType       string
-	Head         bool
-	HasWorkspace bool
-	HasRootfs    bool
-}
-
-type LatestManifest struct {
-	TenantID     string    `json:"tenantID"`
-	AgentID      string    `json:"agentID"`
-	ContainerID  string    `json:"containerID"`
-	CheckpointID uint64    `json:"checkpointID"`
-	OpType       string    `json:"opType"`
-	Head         bool      `json:"head"`
-	HasWorkspace bool      `json:"hasWorkspace,omitempty"`
-	HasRootfs    bool      `json:"hasRootfs,omitempty"`
-	ImageKey     string    `json:"imageKey"`
-	ImageURL     string    `json:"imageURL"`
-	SizeBytes    int64     `json:"sizeBytes"`
-	CreatedAt    time.Time `json:"createdAt"`
 }
 
 type countingReader struct {
@@ -94,31 +73,27 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return k, err
 }
 
-func (u *SeaweedUploader) UploadDir(ctx context.Context, meta UploadMeta, imageDir string) (Stored, error) {
-	return u.UploadSections(ctx, meta, []TarSection{{Dir: imageDir}})
-}
-
-func (u *SeaweedUploader) UploadSections(ctx context.Context, meta UploadMeta, sections []TarSection) (Stored, error) {
+func (s *SeaweedStore) UploadSections(ctx context.Context, meta UploadMeta, sections []TarSection) (Stored, error) {
 	imageKey := fmt.Sprintf("%s/%s/%s/ckpt-%06d.tar.gz",
-		u.prefix, url.PathEscape(meta.TenantID), url.PathEscape(meta.AgentID), meta.CheckpointID)
-	imageURL := u.baseURL + "/" + imageKey
+		s.prefix, url.PathEscape(meta.TenantID), url.PathEscape(meta.AgentID), meta.CheckpointID)
+	imageURL := s.baseURL + "/" + imageKey
 
 	pr, pw := io.Pipe()
+	defer pr.Close()
 	go func() {
-		pw.CloseWithError(ArchiveSectionsTarGZ(ctx, pw, sections))
+		pw.CloseWithError(archiveSectionsTarGZ(ctx, pw, sections))
 	}()
 
 	cr := &countingReader{r: pr}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, imageURL, cr)
 	if err != nil {
-		_ = pr.Close()
 		return Stored{}, err
 	}
 	req.Header.Set("Content-Type", "application/gzip")
+	telemetry.InjectHeaders(ctx, req.Header)
 
-	resp, err := u.client.Do(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
-		_ = pr.Close()
 		return Stored{}, fmt.Errorf("checkpoint: upload to seaweedfs %s: %w", imageURL, err)
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -129,55 +104,52 @@ func (u *SeaweedUploader) UploadSections(ctx context.Context, meta UploadMeta, s
 	}
 
 	now := time.Now().UTC()
-	stored := Stored{
+	imgMeta := ImageMeta{
 		CheckpointID: meta.CheckpointID,
 		OpType:       meta.OpType,
 		Head:         meta.Head,
 		HasWorkspace: meta.HasWorkspace,
 		HasRootfs:    meta.HasRootfs,
-		ContainerID:  meta.ContainerID,
 		ImageKey:     imageKey,
 		ImageURL:     imageURL,
 		SizeBytes:    cr.n.Load(),
-		CreatedAt:    now,
+	}
+	stored := Stored{
+		ImageMeta:   imgMeta,
+		ContainerID: meta.ContainerID,
+		CreatedAt:   now,
 	}
 
 	latestURL := fmt.Sprintf("%s/%s/%s/%s/latest.json",
-		u.baseURL, u.prefix, url.PathEscape(meta.TenantID), url.PathEscape(meta.AgentID))
+		s.baseURL, s.prefix, url.PathEscape(meta.TenantID), url.PathEscape(meta.AgentID))
 	rawManifest, err := json.Marshal(LatestManifest{
-		TenantID:     meta.TenantID,
-		AgentID:      meta.AgentID,
-		ContainerID:  meta.ContainerID,
-		CheckpointID: meta.CheckpointID,
-		OpType:       meta.OpType,
-		Head:         meta.Head,
-		HasWorkspace: meta.HasWorkspace,
-		HasRootfs:    meta.HasRootfs,
-		ImageKey:     imageKey,
-		ImageURL:     imageURL,
-		SizeBytes:    stored.SizeBytes,
-		CreatedAt:    now,
+		ImageMeta:   imgMeta,
+		TenantID:    meta.TenantID,
+		AgentID:     meta.AgentID,
+		ContainerID: meta.ContainerID,
+		CreatedAt:   now,
 	})
 	if err != nil {
 		return Stored{}, err
 	}
 	tenantLatestURL := fmt.Sprintf("%s/%s/%s/latest.json",
-		u.baseURL, u.prefix, url.PathEscape(meta.TenantID))
+		s.baseURL, s.prefix, url.PathEscape(meta.TenantID))
 	for _, dstURL := range []string{latestURL, tenantLatestURL} {
-		if err := u.putJSON(ctx, dstURL, rawManifest); err != nil {
+		if err := s.putJSON(ctx, dstURL, rawManifest); err != nil {
 			return Stored{}, err
 		}
 	}
 	return stored, nil
 }
 
-func (u *SeaweedUploader) putJSON(ctx context.Context, dstURL string, payload []byte) error {
+func (s *SeaweedStore) putJSON(ctx context.Context, dstURL string, payload []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, dstURL, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := u.client.Do(req)
+	telemetry.InjectHeaders(ctx, req.Header)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("checkpoint: seaweedfs PUT %s: %w", dstURL, err)
 	}
@@ -193,22 +165,23 @@ func (u *SeaweedUploader) putJSON(ctx context.Context, dstURL string, payload []
 // DownloadLatest fetches the latest checkpoint manifest for tenantID (and
 // optionally agentID) from SeaweedFS Filer and extracts its tar.gz image into
 // a fresh local directory, returning an idempotent cleanup function.
-func (u *SeaweedUploader) DownloadLatest(ctx context.Context, tenantID, agentID string) (LatestManifest, string, func(), error) {
+func (s *SeaweedStore) DownloadLatest(ctx context.Context, tenantID, agentID string) (LatestManifest, string, func(), error) {
 	if strings.TrimSpace(tenantID) == "" {
 		return LatestManifest{}, "", nil, errors.New("checkpoint: empty tenantID")
 	}
 	latestURL := fmt.Sprintf("%s/%s/%s/latest.json",
-		u.baseURL, u.prefix, url.PathEscape(tenantID))
+		s.baseURL, s.prefix, url.PathEscape(tenantID))
 	if agentID != "" {
 		latestURL = fmt.Sprintf("%s/%s/%s/%s/latest.json",
-			u.baseURL, u.prefix, url.PathEscape(tenantID), url.PathEscape(agentID))
+			s.baseURL, s.prefix, url.PathEscape(tenantID), url.PathEscape(agentID))
 	}
 
 	mReq, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)
 	if err != nil {
 		return LatestManifest{}, "", nil, err
 	}
-	mResp, err := u.client.Do(mReq)
+	telemetry.InjectHeaders(ctx, mReq.Header)
+	mResp, err := s.client.Do(mReq)
 	if err != nil {
 		return LatestManifest{}, "", nil, fmt.Errorf("checkpoint: fetch manifest %s: %w", latestURL, err)
 	}
@@ -232,13 +205,13 @@ func (u *SeaweedUploader) DownloadLatest(ctx context.Context, tenantID, agentID 
 
 	imageURL := manifest.ImageURL
 	if manifest.ImageKey != "" {
-		imageURL = u.baseURL + "/" + strings.TrimLeft(manifest.ImageKey, "/")
+		imageURL = s.baseURL + "/" + strings.TrimLeft(manifest.ImageKey, "/")
 	}
 	if imageURL == "" {
 		return LatestManifest{}, "", nil, fmt.Errorf("checkpoint: manifest %s has empty image URL/key", latestURL)
 	}
 
-	tmpRoot, err := os.MkdirTemp(u.workDir, "anyagent-restore-*")
+	tmpRoot, err := os.MkdirTemp(s.workDir, "anyagent-restore-*")
 	if err != nil {
 		return LatestManifest{}, "", nil, fmt.Errorf("checkpoint: create restore temp dir: %w", err)
 	}
@@ -250,7 +223,8 @@ func (u *SeaweedUploader) DownloadLatest(ctx context.Context, tenantID, agentID 
 		cleanup()
 		return LatestManifest{}, "", nil, err
 	}
-	imgResp, err := u.client.Do(imgReq)
+	telemetry.InjectHeaders(ctx, imgReq.Header)
+	imgResp, err := s.client.Do(imgReq)
 	if err != nil {
 		cleanup()
 		return LatestManifest{}, "", nil, fmt.Errorf("checkpoint: download image %s: %w", imageURL, err)
@@ -262,7 +236,7 @@ func (u *SeaweedUploader) DownloadLatest(ctx context.Context, tenantID, agentID 
 		return LatestManifest{}, "", nil, fmt.Errorf("checkpoint: download image %s: status %d: %s",
 			imageURL, imgResp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
-	if err := ExtractTarGZ(ctx, imgResp.Body, imageDir); err != nil {
+	if err := extractTarGZ(ctx, imgResp.Body, imageDir); err != nil {
 		cleanup()
 		return LatestManifest{}, "", nil, err
 	}

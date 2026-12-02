@@ -1,5 +1,6 @@
 *
 !cmd/
 !pkg/
+!frontend/
 !go.mod
 !go.sum

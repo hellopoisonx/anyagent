@@ -3,7 +3,16 @@ package resource
 import (
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
+)
+
+// Well-known resource URI schemes implemented by built-in resolvers.
+const (
+	TypeFile     = "file"
+	TypeManifest = "manifest"
+	TypeAgent    = "agent"
+	TypeTime     = "time"
 )
 
 type Link struct {
@@ -30,6 +39,36 @@ func (l Link) String() string {
 	return b.String()
 }
 
+// QueryInt parses query parameter key as a non-negative integer.
+func (l Link) QueryInt(key string) (int, bool, error) {
+	raw := l.Query.Get(key)
+	if raw == "" {
+		return 0, false, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 {
+		return 0, false, fmt.Errorf("%w: %s: expected non-negative integer, got %q", ErrInvalidLink, key, raw)
+	}
+	return v, true, nil
+}
+
+// QueryBool reports whether query parameter key is explicitly "true".
+func (l Link) QueryBool(key string) bool {
+	return l.Query.Get(key) == "true"
+}
+
+// SetQueryDefault sets query parameter key to value when value is non-empty
+// and key is not already present on l.
+func (l *Link) SetQueryDefault(key, value string) {
+	if value == "" || l.Query.Get(key) != "" {
+		return
+	}
+	if l.Query == nil {
+		l.Query = url.Values{}
+	}
+	l.Query.Set(key, value)
+}
+
 func Format(typ, path string) string {
 	return strings.ToLower(typ) + "://" + path
 }
@@ -40,6 +79,23 @@ func IsLink(raw string) bool {
 	}
 	typ, _, ok := strings.Cut(raw, "://")
 	return ok && validType(typ)
+}
+
+// Normalize parses raw as a Link when it already has a <type>:// scheme,
+// or wraps it as a plain path under defaultType otherwise.
+func Normalize(raw, defaultType string) (Link, error) {
+	if IsLink(raw) {
+		return Parse(raw)
+	}
+	typ := strings.ToLower(defaultType)
+	if raw == "" || !validType(typ) {
+		return Link{}, fmt.Errorf("%w: %q", ErrInvalidLink, raw)
+	}
+	return Link{
+		Type: typ,
+		Path: raw,
+		Raw:  Format(typ, raw),
+	}, nil
 }
 
 func Parse(raw string) (Link, error) {

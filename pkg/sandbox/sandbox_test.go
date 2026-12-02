@@ -18,15 +18,17 @@ import (
 	"time"
 
 	_ "anyagent/pkg/ai/adapter/openai"
+	"anyagent/pkg/ai/aitest"
 	"anyagent/pkg/bus"
 	"anyagent/pkg/checkpoint"
+	_ "anyagent/pkg/resource/builtin"
 	_ "anyagent/pkg/tools/meta"
 	"anyagent/pkg/web"
 	"anyagent/pkg/worker"
 )
 
 type fakeClusterSandbox struct {
-	sbx       Sandbox
+	sbx       sandboxCR
 	reads     int
 	workerSrv *http.Server
 	workerMgr *bus.Manager
@@ -35,22 +37,7 @@ type fakeClusterSandbox struct {
 }
 
 func TestTenantIsolatedGVisorSandboxBridgeAndCheckpointE2E(t *testing.T) {
-	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		msg, _ := json.Marshal([]map[string]any{{
-			"type": "message", "id": "m1", "role": "assistant", "status": "completed",
-			"content": []map[string]any{{"type": "output_text", "text": "isolated gvisor answer", "annotations": []any{}}},
-		}})
-		resp, _ := json.Marshal(map[string]any{
-			"type": "response.completed",
-			"response": map[string]any{
-				"id": "r1", "object": "response", "created_at": 1,
-				"status": "completed", "model": "gpt-test", "output": json.RawMessage(msg),
-			},
-		})
-		_, _ = w.Write([]byte("data: " + string(resp) + "\n\n"))
-	}))
-	defer provider.Close()
+	provider := aitest.NewStaticServer(t, "isolated gvisor answer")
 
 	var (
 		clusterMu sync.Mutex
@@ -71,12 +58,12 @@ func TestTenantIsolatedGVisorSandboxBridgeAndCheckpointE2E(t *testing.T) {
 		const prefix = "/apis/agents.x-k8s.io/v1beta1/namespaces/anyagent/sandboxes"
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == prefix:
-			var sbx Sandbox
+			var sbx sandboxCR
 			if err := json.NewDecoder(r.Body).Decode(&sbx); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			tenantID := sbx.Metadata.Labels[LabelTenant]
+			tenantID := sbx.Metadata.Labels[labelTenant]
 			ln, err := bus.Listen("127.0.0.1:0")
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -116,16 +103,16 @@ func TestTenantIsolatedGVisorSandboxBridgeAndCheckpointE2E(t *testing.T) {
 			cur := entry.sbx
 			// Simulate cold-start: first poll reports DependenciesNotReady, subsequent polls Ready=True.
 			if entry.reads >= 2 {
-				cur.Status = SandboxStatus{
+				cur.Status = sandboxStatus{
 					PodIPs:   []string{entry.host + ":" + strconv.Itoa(entry.port)},
 					NodeName: "gvisor-node-1",
-					Conditions: []Condition{
+					Conditions: []condition{
 						{Type: "Ready", Status: "True", Reason: "SandboxReady"},
 					},
 				}
 			} else {
-				cur.Status = SandboxStatus{
-					Conditions: []Condition{
+				cur.Status = sandboxStatus{
+					Conditions: []condition{
 						{Type: "Ready", Status: "False", Reason: "DependenciesNotReady"},
 					},
 				}
@@ -147,7 +134,7 @@ func TestTenantIsolatedGVisorSandboxBridgeAndCheckpointE2E(t *testing.T) {
 
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/anyagent/pods":
 			sel := r.URL.Query().Get("labelSelector")
-			_, tenantID, _ := strings.Cut(sel, LabelTenant+"=")
+			_, tenantID, _ := strings.Cut(sel, labelTenant+"=")
 			resp := map[string]any{
 				"items": []map[string]any{{
 					"status": map[string]any{
@@ -161,6 +148,12 @@ func TestTenantIsolatedGVisorSandboxBridgeAndCheckpointE2E(t *testing.T) {
 				}},
 			}
 			_ = json.NewEncoder(w).Encode(resp)
+
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/nodes/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"metadata": map[string]any{"name": strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/")},
+				"status":   map[string]any{"conditions": []map[string]any{{"type": "Ready", "status": "True"}}},
+			})
 
 		default:
 			http.Error(w, "unexpected route "+r.Method+" "+r.URL.Path, http.StatusNotFound)
@@ -209,9 +202,16 @@ func TestTenantIsolatedGVisorSandboxBridgeAndCheckpointE2E(t *testing.T) {
 			return []byte("checkpointed"), nil
 		},
 	})
-	uploader, err := checkpoint.NewSeaweedUploader(checkpoint.SeaweedConfig{FilerURL: weed.URL})
+	store, err := checkpoint.NewSeaweedStore(checkpoint.SeaweedConfig{FilerURL: weed.URL})
 	if err != nil {
-		t.Fatalf("NewSeaweedUploader: %v", err)
+		t.Fatalf("NewSeaweedStore: %v", err)
+	}
+	backend, err := checkpoint.NewLocalBackend(checkpoint.LocalBackendConfig{
+		Dumper: dumper,
+		Store:  store,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
 	}
 
 	k8sClient, err := NewK8sClient(K8sConfig{
@@ -235,9 +235,14 @@ func TestTenantIsolatedGVisorSandboxBridgeAndCheckpointE2E(t *testing.T) {
 	defer sbxMgr.Close()
 
 	ckptSvc, err := checkpoint.NewService(checkpoint.Options{
-		Dumper:   dumper,
-		Uploader: uploader,
-		Resolver: sbxMgr.ContainerID,
+		Backend: backend,
+		TargetResolver: func(ctx context.Context, tenantID, agentID string) (checkpoint.Target, error) {
+			cid, err := k8sClient.resolveContainerID(ctx, tenantID)
+			if err != nil {
+				return checkpoint.Target{}, err
+			}
+			return checkpoint.Target{TenantID: tenantID, AgentID: agentID, ContainerID: cid}, nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("checkpoint.NewService: %v", err)
@@ -251,13 +256,15 @@ func TestTenantIsolatedGVisorSandboxBridgeAndCheckpointE2E(t *testing.T) {
 
 	storedCh := make(chan checkpoint.Stored, 8)
 	controlBuses.OnTenant(func(_ string, b *bus.Bus) {
-		bus.Subscribe(b, string(checkpoint.EventStored), func(_ context.Context, e bus.Event[checkpoint.Stored]) error {
+		if _, err := bus.Subscribe(context.Background(), b, string(checkpoint.EventStored), func(_ context.Context, e bus.Event[checkpoint.Stored]) error {
 			storedCh <- e.Payload
 			return nil
-		})
+		}); err != nil {
+			t.Errorf("bus.Subscribe EventStored: %v", err)
+		}
 	})
 
-	httpSrv := httptest.NewServer(web.New(controlBuses).Routes())
+	httpSrv := httptest.NewServer(web.New(controlBuses, web.WithInsecureNoAuth()).Routes())
 	defer httpSrv.Close()
 	client := &http.Client{Timeout: 10 * time.Second}
 
@@ -286,7 +293,7 @@ func TestTenantIsolatedGVisorSandboxBridgeAndCheckpointE2E(t *testing.T) {
 	if !exists {
 		t.Fatalf("Sandbox CR %q not created", sbxName)
 	}
-	if provisioned.sbx.APIVersion != AgentSandboxAPIVersion || provisioned.sbx.Kind != AgentSandboxKind {
+	if provisioned.sbx.APIVersion != agentSandboxAPIVersion || provisioned.sbx.Kind != agentSandboxKind {
 		t.Errorf("Sandbox GVK = %s/%s", provisioned.sbx.APIVersion, provisioned.sbx.Kind)
 	}
 	if got := provisioned.sbx.Spec.PodTemplate.Spec.RuntimeClassName; got != "gvisor" {
@@ -345,22 +352,7 @@ func TestTenantIsolatedGVisorSandboxBridgeAndCheckpointE2E(t *testing.T) {
 }
 
 func TestSandboxWarmPoolClaimE2E(t *testing.T) {
-	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		msg, _ := json.Marshal([]map[string]any{{
-			"type": "message", "id": "m1", "role": "assistant", "status": "completed",
-			"content": []map[string]any{{"type": "output_text", "text": "warm pool gvisor answer", "annotations": []any{}}},
-		}})
-		resp, _ := json.Marshal(map[string]any{
-			"type": "response.completed",
-			"response": map[string]any{
-				"id": "r1", "object": "response", "created_at": 1,
-				"status": "completed", "model": "gpt-test", "output": json.RawMessage(msg),
-			},
-		})
-		_, _ = w.Write([]byte("data: " + string(resp) + "\n\n"))
-	}))
-	defer provider.Close()
+	provider := aitest.NewStaticServer(t, "warm pool gvisor answer")
 
 	// Pre-warm one unbound worker Pod before any tenant arrives (simulating SandboxWarmPool).
 	warmLn, err := bus.Listen("127.0.0.1:0")
@@ -382,7 +374,7 @@ func TestSandboxWarmPoolClaimE2E(t *testing.T) {
 	const warmSandboxName = "anyagent-warm-pool-abc12"
 	var (
 		mu          sync.Mutex
-		claims      = map[string]SandboxClaim{}
+		claims      = map[string]sandboxClaim{}
 		deleted     []string
 		warmAdopted int
 	)
@@ -400,16 +392,16 @@ func TestSandboxWarmPoolClaimE2E(t *testing.T) {
 					t.Errorf("SandboxClaim must not set spec.env (forces cold start): %s", rawBody)
 				}
 			}
-			var claim SandboxClaim
+			var claim sandboxClaim
 			if err := json.Unmarshal(rawBody, &claim); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
 			mu.Lock()
 			warmAdopted++
-			claim.Status = SandboxClaimStatus{
-				Conditions: []Condition{{Type: "Ready", Status: "True", Reason: "SandboxReady"}},
-				Sandbox: SandboxClaimSandboxStatus{
+			claim.Status = sandboxClaimStatus{
+				Conditions: []condition{{Type: "Ready", Status: "True", Reason: "SandboxReady"}},
+				Sandbox: sandboxClaimSandboxStatus{
 					Name:   warmSandboxName,
 					PodIPs: []string{warmTCP.IP.String() + ":" + strconv.Itoa(warmTCP.Port)},
 				},
@@ -479,7 +471,7 @@ func TestSandboxWarmPoolClaimE2E(t *testing.T) {
 	defer controlBuses.Close()
 	sbxMgr.AttachManager(controlBuses)
 
-	httpSrv := httptest.NewServer(web.New(controlBuses).Routes())
+	httpSrv := httptest.NewServer(web.New(controlBuses, web.WithInsecureNoAuth()).Routes())
 	defer httpSrv.Close()
 	client := &http.Client{Timeout: 10 * time.Second}
 
@@ -505,8 +497,8 @@ func TestSandboxWarmPoolClaimE2E(t *testing.T) {
 	if claim.Spec.WarmPoolRef.Name != "anyagent-warm-pool" {
 		t.Errorf("WarmPoolRef.Name = %q, want anyagent-warm-pool", claim.Spec.WarmPoolRef.Name)
 	}
-	if got := claim.Spec.AdditionalPodMetadata.Labels[LabelSafeTenant]; got != "umbrella" {
-		t.Errorf("AdditionalPodMetadata label %s = %q, want umbrella", LabelSafeTenant, got)
+	if got := claim.Spec.AdditionalPodMetadata.Labels[labelSafeTenant]; got != "umbrella" {
+		t.Errorf("AdditionalPodMetadata label %s = %q, want umbrella", labelSafeTenant, got)
 	}
 
 	runResp, err := client.Post(httpSrv.URL+"/api/agents/"+created.ID+"/runs", "application/json",
@@ -528,9 +520,9 @@ func TestSandboxWarmPoolClaimE2E(t *testing.T) {
 	}
 
 	// ContainerID resolves via SandboxClaim.Status.Sandbox.Name -> Pod GET.
-	cid, err := sbxMgr.ContainerID(context.Background(), "umbrella", created.ID)
+	cid, err := k8sClient.resolveContainerID(context.Background(), "umbrella")
 	if err != nil || cid != "runsc-warm-"+warmSandboxName {
-		t.Fatalf("ContainerID = (%q, %v), want runsc-warm-%s", cid, err, warmSandboxName)
+		t.Fatalf("resolveContainerID = (%q, %v), want runsc-warm-%s", cid, err, warmSandboxName)
 	}
 
 	// Deleting the tenant's last session deletes the SandboxClaim (releasing Sandbox & triggering pool replenish).
@@ -550,25 +542,10 @@ func TestSandboxWarmPoolClaimE2E(t *testing.T) {
 }
 
 func TestNodeCrashRecoveryPullFromSeaweedAndStateManagementE2E(t *testing.T) {
-	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		msg, _ := json.Marshal([]map[string]any{{
-			"type": "message", "id": "m1", "role": "assistant", "status": "completed",
-			"content": []map[string]any{{"type": "output_text", "text": "post-recovery answer", "annotations": []any{}}},
-		}})
-		resp, _ := json.Marshal(map[string]any{
-			"type": "response.completed",
-			"response": map[string]any{
-				"id": "r1", "object": "response", "created_at": 1,
-				"status": "completed", "model": "gpt-test", "output": json.RawMessage(msg),
-			},
-		})
-		_, _ = w.Write([]byte("data: " + string(resp) + "\n\n"))
-	}))
-	defer provider.Close()
+	provider := aitest.NewStaticServer(t, "post-recovery answer")
 
 	type clusterEntry struct {
-		sbx       Sandbox
+		sbx       sandboxCR
 		podName   string
 		nodeName  string
 		cid       string
@@ -598,12 +575,12 @@ func TestNodeCrashRecoveryPullFromSeaweedAndStateManagementE2E(t *testing.T) {
 		const sbxPrefix = "/apis/agents.x-k8s.io/v1beta1/namespaces/anyagent/sandboxes"
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == sbxPrefix:
-			var sbx Sandbox
+			var sbx sandboxCR
 			if err := json.NewDecoder(r.Body).Decode(&sbx); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			tenantID := sbx.Metadata.Labels[LabelTenant]
+			tenantID := sbx.Metadata.Labels[labelTenant]
 			ln, err := bus.Listen("127.0.0.1:0")
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -652,10 +629,10 @@ func TestNodeCrashRecoveryPullFromSeaweedAndStateManagementE2E(t *testing.T) {
 				condStatus = "False"
 				condReason = "NodeLost"
 			}
-			cur.Status = SandboxStatus{
+			cur.Status = sandboxStatus{
 				PodIPs:     []string{entry.addr},
 				NodeName:   entry.nodeName,
-				Conditions: []Condition{{Type: "Ready", Status: condStatus, Reason: condReason}},
+				Conditions: []condition{{Type: "Ready", Status: condStatus, Reason: condReason}},
 			}
 			clusterMu.Unlock()
 			_ = json.NewEncoder(w).Encode(cur)
@@ -673,10 +650,14 @@ func TestNodeCrashRecoveryPullFromSeaweedAndStateManagementE2E(t *testing.T) {
 
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/anyagent/pods":
 			sel := r.URL.Query().Get("labelSelector")
-			_, tenantID, _ := strings.Cut(sel, LabelTenant+"=")
+			_, tenantID, _ := strings.Cut(sel, labelTenant+"=")
 			name := SandboxName(tenantID)
 			clusterMu.Lock()
-			entry, ok := sandboxes[name]
+			entryPtr, ok := sandboxes[name]
+			var entry clusterEntry
+			if ok {
+				entry = *entryPtr
+			}
 			clusterMu.Unlock()
 			if !ok {
 				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
@@ -793,12 +774,12 @@ func TestNodeCrashRecoveryPullFromSeaweedAndStateManagementE2E(t *testing.T) {
 		},
 	}
 
-	seaweedStore, err := checkpoint.NewSeaweedUploader(checkpoint.SeaweedConfig{
+	seaweedStore, err := checkpoint.NewSeaweedStore(checkpoint.SeaweedConfig{
 		FilerURL: weed.URL,
 		WorkDir:  t.TempDir(),
 	})
 	if err != nil {
-		t.Fatalf("NewSeaweedUploader: %v", err)
+		t.Fatalf("NewSeaweedStore: %v", err)
 	}
 	k8sClient, err := NewK8sClient(K8sConfig{
 		APIServer:   k8sAPI.URL,
@@ -809,13 +790,22 @@ func TestNodeCrashRecoveryPullFromSeaweedAndStateManagementE2E(t *testing.T) {
 		t.Fatalf("NewK8sClient: %v", err)
 	}
 
+	localBackend, err := checkpoint.NewLocalBackend(checkpoint.LocalBackendConfig{
+		Dumper:   checkpoint.NewRunscDumper(runscCfg),
+		Restorer: checkpoint.NewRunscRestorer(runscCfg),
+		Store:    seaweedStore,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
 	ckptSvc, err := checkpoint.NewService(checkpoint.Options{
-		Dumper:     checkpoint.NewRunscDumper(runscCfg),
-		Uploader:   seaweedStore,
-		Downloader: seaweedStore,
-		Restorer:   checkpoint.NewRunscRestorer(runscCfg),
-		Resolver: func(ctx context.Context, tenantID, _ string) (string, error) {
-			return k8sClient.ResolveContainerID(ctx, tenantID)
+		Backend: localBackend,
+		TargetResolver: func(ctx context.Context, tenantID, agentID string) (checkpoint.Target, error) {
+			cid, err := k8sClient.resolveContainerID(ctx, tenantID)
+			if err != nil {
+				return checkpoint.Target{}, err
+			}
+			return checkpoint.Target{TenantID: tenantID, AgentID: agentID, ContainerID: cid}, nil
 		},
 	})
 	if err != nil {
@@ -828,9 +818,14 @@ func TestNodeCrashRecoveryPullFromSeaweedAndStateManagementE2E(t *testing.T) {
 		ReadyTimeout:   5 * time.Second,
 		PollInterval:   10 * time.Millisecond,
 		HealthInterval: 25 * time.Millisecond,
-		Restore: func(ctx context.Context, target RestoreTarget) error {
-			_, _, err := ckptSvc.RestoreLatest(ctx, target.TenantID, "", target.ContainerID)
-			return err
+		Restorer: funcRestorer{
+			restore: func(ctx context.Context, target RestoreTarget) error {
+				_, _, err := ckptSvc.RestoreTarget(ctx, checkpoint.Target{
+					TenantID:    target.TenantID,
+					ContainerID: target.ContainerID,
+				})
+				return err
+			},
 		},
 	})
 	if err != nil {
@@ -848,24 +843,30 @@ func TestNodeCrashRecoveryPullFromSeaweedAndStateManagementE2E(t *testing.T) {
 		restoreCh = make(chan checkpoint.Restored, 4)
 	)
 	buses.OnTenant(func(_ string, b *bus.Bus) {
-		bus.Subscribe(b, string(EventStateChanged), func(_ context.Context, e bus.Event[StateChanged]) error {
+		if _, err := bus.Subscribe(context.Background(), b, string(EventStateChanged), func(_ context.Context, e bus.Event[StateChanged]) error {
 			evMu.Lock()
 			states = append(states, e.Payload.State)
 			evMu.Unlock()
 			return nil
-		})
-		bus.Subscribe(b, string(checkpoint.EventStored), func(_ context.Context, e bus.Event[checkpoint.Stored]) error {
+		}); err != nil {
+			t.Errorf("bus.Subscribe EventStateChanged: %v", err)
+		}
+		if _, err := bus.Subscribe(context.Background(), b, string(checkpoint.EventStored), func(_ context.Context, e bus.Event[checkpoint.Stored]) error {
 			storedCh <- e.Payload
 			return nil
-		})
-		bus.Subscribe(b, string(checkpoint.EventRestored), func(_ context.Context, e bus.Event[checkpoint.Restored]) error {
+		}); err != nil {
+			t.Errorf("bus.Subscribe EventStored: %v", err)
+		}
+		if _, err := bus.Subscribe(context.Background(), b, string(checkpoint.EventRestored), func(_ context.Context, e bus.Event[checkpoint.Restored]) error {
 			restoreCh <- e.Payload
 			return nil
-		})
+		}); err != nil {
+			t.Errorf("bus.Subscribe EventRestored: %v", err)
+		}
 	})
 	sbxMgr.AttachManager(buses)
 	ckptSvc.AttachManager(buses)
-	httpSrv := httptest.NewServer(web.New(buses).Routes())
+	httpSrv := httptest.NewServer(web.New(buses, web.WithInsecureNoAuth()).Routes())
 	defer httpSrv.Close()
 	client := &http.Client{Timeout: 10 * time.Second}
 

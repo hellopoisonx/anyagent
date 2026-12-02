@@ -2,8 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,20 +16,24 @@ import (
 	"github.com/gin-gonic/gin"
 
 	_ "anyagent/pkg/ai/adapter/openai" // the session's adapter; the scripted model below answers instead
+	"anyagent/pkg/ai/aitest"
 	"anyagent/pkg/bus"
+	_ "anyagent/pkg/resource/builtin"
 	_ "anyagent/pkg/tools/meta" // register the real read tool
 	"anyagent/pkg/web"
+	"anyagent/pkg/webproto"
+	"anyagent/pkg/worker"
 )
 
 func TestParseVerdict(t *testing.T) {
 	for _, tc := range []struct {
 		line string
-		want approvalDecision
+		want webproto.ApprovalDecision
 	}{
-		{"y", approvalDecision{Approved: true}},
-		{"n not now", approvalDecision{Reason: "not now"}},
-		{" A ", approvalDecision{Approved: true, Remember: true}},
-		{"d\tbye", approvalDecision{Remember: true, Reason: "bye"}},
+		{"y", webproto.ApprovalDecision{Approved: true}},
+		{"n not now", webproto.ApprovalDecision{Reason: "not now"}},
+		{" A ", webproto.ApprovalDecision{Approved: true, Remember: true}},
+		{"d\tbye", webproto.ApprovalDecision{Remember: true, Reason: "bye"}},
 	} {
 		if got, ok := parseVerdict(tc.line); !ok || got != tc.want {
 			t.Errorf("parseVerdict(%q) = %+v, %v; want %+v, true", tc.line, got, ok, tc.want)
@@ -42,48 +46,49 @@ func TestParseVerdict(t *testing.T) {
 	}
 }
 
+func TestTUIClientAuthHeaders(t *testing.T) {
+	var gotAuth, gotTenant string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotTenant = r.Header.Get("X-Anyagent-Tenant")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(webproto.SessionSummary{ID: "ag_1"})
+	}))
+	defer srv.Close()
+
+	c := &tuiClient{base: srv.URL, authToken: "tok-secret", tenantID: "acme", http: srv.Client()}
+	id, err := c.createAgent(context.Background(), "openai", "m", "", webproto.ApprovalYolo)
+	if err != nil {
+		t.Fatalf("createAgent: %v", err)
+	}
+	if id != "ag_1" {
+		t.Fatalf("id = %q, want ag_1", id)
+	}
+	if gotAuth != "Bearer tok-secret" || gotTenant != "acme" {
+		t.Fatalf("headers auth=%q tenant=%q, want Bearer tok-secret / acme", gotAuth, gotTenant)
+	}
+}
+
 // TestApprovalCard drives main end to end against the real web server and
 // executor in ask mode: the scripted model calls read, the card consumes
 // the verdict from stdin, and the cycle resumes.
 func TestApprovalCard(t *testing.T) {
 	gin.SetMode(gin.ReleaseMode)
-	time.AfterFunc(30*time.Second, func() { panic("cmd/tui: approval card test did not finish in 30s") })
-
 	note := filepath.Join(t.TempDir(), "note.txt")
 	if err := os.WriteFile(note, []byte("hello from note"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// The model calls read until a tool result is replayed back to it.
-	args, _ := json.Marshal(map[string]string{"path": note})
-	call, _ := json.Marshal(map[string]any{
-		"type": "function_call", "id": "fc", "call_id": "call_card",
-		"name": "read", "arguments": string(args), "status": "completed",
-	})
-	answer, _ := json.Marshal([]map[string]any{{
-		"type": "message", "id": "m", "role": "assistant", "status": "completed",
-		"content": []map[string]any{{"type": "output_text", "text": "done reading", "annotations": []any{}}},
-	}})
-	completed := func(output string) string {
-		b, _ := json.Marshal(map[string]any{"type": "response.completed", "response": map[string]any{
-			"id": "r", "object": "response", "created_at": 1, "status": "completed", "model": "m", "output": json.RawMessage(output),
-		}})
-		return "data: " + string(b) + "\n\n"
-	}
-	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		w.Header().Set("Content-Type", "text/event-stream") // must precede the first write
+	model := aitest.NewDynamicServer(t, func(body []byte) string {
 		if bytes.Contains(body, []byte(`"function_call_output"`)) {
-			fmt.Fprint(w, completed(string(answer)))
-			return
+			return aitest.SSE(aitest.Completed(aitest.TextItem("done reading")))
 		}
-		fmt.Fprint(w, completed("["+string(call)+"]"))
-	}))
-	defer model.Close()
-
+		return aitest.SSE(aitest.Completed(aitest.FunctionCallItem("call_card", "read", map[string]string{"path": note})))
+	})
 	buses := bus.NewManager()
 	defer buses.Close()
-	engine := web.New(buses).Routes()
+	worker.AttachManager(buses)
+	engine := web.New(buses, web.WithInsecureNoAuth()).Routes()
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// main has no baseURL knob: point every new session at the model above.
 		if r.Method == http.MethodPost && r.URL.Path == "/api/agents" {
@@ -117,34 +122,17 @@ func TestApprovalCard(t *testing.T) {
 		{"stdin closed at the card", "read the note\n", []string{"abandoned"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			screen := runMain(t, tc.input)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			var screen bytes.Buffer
+			if err := run(ctx, os.Getenv, strings.NewReader(tc.input), &screen); err != nil {
+				t.Fatalf("run: %v\nscreen:\n%s", err, screen.String())
+			}
 			for _, want := range tc.wants {
-				if !strings.Contains(screen, want) {
-					t.Errorf("screen lacks %q:\n%s", want, screen)
+				if !strings.Contains(screen.String(), want) {
+					t.Errorf("screen lacks %q:\n%s", want, screen.String())
 				}
 			}
 		})
 	}
-}
-
-// runMain runs main with input on stdin and returns what it printed.
-func runMain(t *testing.T, input string) string {
-	t.Helper()
-	kbd, writes, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	fmt.Fprint(writes, input)
-	writes.Close()
-	screen, err := os.CreateTemp(t.TempDir(), "screen")
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdin, stdout := os.Stdin, os.Stdout
-	os.Stdin, os.Stdout = kbd, screen
-	main()
-	os.Stdin, os.Stdout = stdin, stdout
-	screen.Close()
-	out, _ := os.ReadFile(screen.Name())
-	return string(out)
 }

@@ -11,6 +11,7 @@ import (
 
 	"anyagent/pkg/ai"
 	"anyagent/pkg/bus"
+	"anyagent/pkg/resource"
 )
 
 // stubTool records the raw arguments it receives and replays a canned
@@ -69,8 +70,8 @@ func TestRunSync(t *testing.T) {
 		CallID: "c1", Name: "stub_sync",
 		Arguments: `{"command": "ls", "async": false}`,
 	})
-	if res.CallID != "c1" || res.Output != "hello" {
-		t.Errorf("ToolResult = %#v, want CallID c1 with output %q", res, "hello")
+	if res.Result.CallID != "c1" || res.Result.Output != "hello" || res.IsAsync() {
+		t.Errorf("RunResult = %#v, want sync CallID c1 with output %q", res, "hello")
 	}
 	select {
 	case got := <-stub.args:
@@ -100,17 +101,22 @@ func TestRunAsync(t *testing.T) {
 	ex := NewExecutor(b, "", "ag1")
 
 	completed := make(chan Completed, 1)
-	bus.Subscribe(b, string(EventCompleted), func(_ context.Context, e bus.Event[Completed]) error {
+	if _, err := bus.Subscribe(context.Background(), b, string(EventCompleted), func(_ context.Context, e bus.Event[Completed]) error {
 		completed <- e.Payload
 		return nil
-	})
+	}); err != nil {
+		t.Fatalf("Subscribe completed: %v", err)
+	}
 
 	res := ex.Run(context.Background(), ai.ToolCall{
 		CallID: "c2", Name: "stub_async",
 		Arguments: `{"command": "sleep", "async": true}`,
 	})
-	if !strings.Contains(res.Output, "inv_") {
-		t.Fatalf("placeholder output %q carries no invocation ID", res.Output)
+	if !res.IsAsync() || !strings.HasPrefix(res.AsyncInvocationID, "inv_") {
+		t.Fatalf("RunResult = %+v, want async invocation ID", res)
+	}
+	if !strings.Contains(res.Result.Output, res.AsyncInvocationID) {
+		t.Fatalf("placeholder output %q lacks invocation ID %q", res.Result.Output, res.AsyncInvocationID)
 	}
 
 	select {
@@ -121,32 +127,20 @@ func TestRunAsync(t *testing.T) {
 		if c.Output != "world" || c.Failed {
 			t.Errorf("Completed output = %q (failed %v), want %q", c.Output, c.Failed, "world")
 		}
-		if !strings.Contains(res.Output, c.InvocationID) {
-			t.Errorf("placeholder %q does not reference completion invocation %q", res.Output, c.InvocationID)
+		if res.AsyncInvocationID != c.InvocationID || !strings.Contains(res.Result.Output, c.InvocationID) {
+			t.Errorf("async handoff %+v does not match completion invocation %q", res, c.InvocationID)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no completion event within 2s")
 	}
 }
 
-// TestAsyncPlaceholderRoundTrip: the placeholder format has one producer
-// and one parser; anything else — plain outputs, malformed IDs — is not a
-// placeholder.
-func TestAsyncPlaceholderRoundTrip(t *testing.T) {
+// TestAsyncPlaceholderOutput verifies the LLM-visible placeholder mentions the invocation ID.
+func TestAsyncPlaceholderOutput(t *testing.T) {
 	id := newInvocationID()
 	out := AsyncPlaceholderOutput(id)
-	if got, ok := AsyncPlaceholderInvocation(out); !ok || got != id {
-		t.Errorf("AsyncPlaceholderInvocation(%q) = %q, %v; want %q, true", out, got, ok, id)
-	}
-	for _, not := range []string{
-		"", "hello world",
-		"async invocation  accepted; the result will arrive as a notification message",
-		"async invocation inv_x accepted",
-		"async invocation inv_x accepted; the result will arrive as a notification message and more",
-	} {
-		if _, ok := AsyncPlaceholderInvocation(not); ok {
-			t.Errorf("AsyncPlaceholderInvocation(%q) accepted a non-placeholder", not)
-		}
+	if !strings.Contains(out, id) {
+		t.Errorf("AsyncPlaceholderOutput(%q) = %q, missing invocation ID", id, out)
 	}
 }
 
@@ -162,15 +156,19 @@ func TestRunTruncatesOversizedOutput(t *testing.T) {
 	res := ex.Run(context.Background(), ai.ToolCall{
 		CallID: "c_big", Name: "stub_huge", Arguments: `{"command": "dump"}`,
 	})
-	if !strings.Contains(res.Output, "stub_huge") || !strings.Contains(res.Output, `"c_big"`) {
-		t.Errorf("truncated output %q lacks the stub tool/call_id mention", res.Output)
+	if !strings.Contains(res.Result.Output, "stub_huge") || !strings.Contains(res.Result.Output, "expand_tool_result") || !strings.Contains(res.Result.Output, `"c_big"`) {
+		t.Errorf("truncated output %q lacks tool/expand_tool_result/call_id mention", res.Result.Output)
 	}
-	if strings.Contains(res.Output, strings.Repeat("x", OutputViewLimit)) {
+	if strings.Contains(res.Result.Output, strings.Repeat("x", OutputViewLimit)) {
 		t.Error("truncated output leaked the full body")
 	}
-	full, ok := LoadToolOutput("c_big")
-	if !ok || len(full) != OutputViewLimit+1 {
-		t.Errorf("stored output = %d bytes (found %v), want the full %d bytes", len(full), ok, OutputViewLimit+1)
+	agCtx := resource.WithScope(context.Background(), resource.Scope{Bus: ex.b, AgentID: "ag1"})
+	m, ok := LoadManifestContext(agCtx, "c_big")
+	if !ok || len(m.Output) != OutputViewLimit+1 {
+		t.Errorf("stored output = %d bytes (found %v), want the full %d bytes", len(m.Output), ok, OutputViewLimit+1)
+	}
+	if _, ok := LoadManifestContext(context.Background(), "c_big"); ok {
+		t.Error("unscoped LoadManifestContext leaked agent-scoped tool output")
 	}
 
 	// Within the limit: passthrough, nothing stored.
@@ -178,10 +176,10 @@ func TestRunTruncatesOversizedOutput(t *testing.T) {
 	res = ex.Run(context.Background(), ai.ToolCall{
 		CallID: "c_small", Name: "stub_small", Arguments: `{"command": "ls"}`,
 	})
-	if res.Output != "small" {
-		t.Errorf("small output = %q, want passthrough", res.Output)
+	if res.Result.Output != "small" {
+		t.Errorf("small output = %q, want passthrough", res.Result.Output)
 	}
-	if _, ok := LoadToolOutput("c_small"); ok {
+	if _, ok := LoadManifestContext(agCtx, "c_small"); ok {
 		t.Error("untruncated output must not be stored")
 	}
 }
@@ -196,10 +194,12 @@ func TestRunAsyncTruncatesOutput(t *testing.T) {
 	ex := NewExecutor(b, "", "ag1")
 
 	completed := make(chan Completed, 1)
-	bus.Subscribe(b, string(EventCompleted), func(_ context.Context, e bus.Event[Completed]) error {
+	if _, err := bus.Subscribe(context.Background(), b, string(EventCompleted), func(_ context.Context, e bus.Event[Completed]) error {
 		completed <- e.Payload
 		return nil
-	})
+	}); err != nil {
+		t.Fatalf("Subscribe completed: %v", err)
+	}
 
 	ex.Run(context.Background(), ai.ToolCall{
 		CallID: "c4", Name: "stub_async_huge",
@@ -214,12 +214,13 @@ func TestRunAsyncTruncatesOutput(t *testing.T) {
 		if strings.Contains(c.Output, strings.Repeat("y", OutputViewLimit)) {
 			t.Error("completion leaked the full body")
 		}
-		if !strings.Contains(c.Output, "stub_async_huge") {
-			t.Errorf("completion output %q lacks the truncation stub", c.Output)
+		if !strings.Contains(c.Output, "stub_async_huge") || !strings.Contains(c.Output, "expand_tool_result") {
+			t.Errorf("completion output %q lacks the truncation stub with expand_tool_result hint", c.Output)
 		}
-		full, ok := LoadToolOutput("c4")
-		if !ok || len(full) != OutputViewLimit+10 {
-			t.Errorf("stored output = %d bytes (found %v), want the full %d bytes", len(full), ok, OutputViewLimit+10)
+		agCtx := resource.WithScope(context.Background(), resource.Scope{Bus: b, AgentID: "ag1"})
+		m, ok := LoadManifestContext(agCtx, "c4")
+		if !ok || len(m.Output) != OutputViewLimit+10 {
+			t.Errorf("stored output = %d bytes (found %v), want the full %d bytes", len(m.Output), ok, OutputViewLimit+10)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no completion event within 2s")
@@ -236,10 +237,12 @@ func TestRunAsyncFailure(t *testing.T) {
 	ex := NewExecutor(b, "", "ag1")
 
 	completed := make(chan Completed, 1)
-	bus.Subscribe(b, string(EventCompleted), func(_ context.Context, e bus.Event[Completed]) error {
+	if _, err := bus.Subscribe(context.Background(), b, string(EventCompleted), func(_ context.Context, e bus.Event[Completed]) error {
 		completed <- e.Payload
 		return nil
-	})
+	}); err != nil {
+		t.Fatalf("Subscribe completed: %v", err)
+	}
 
 	ex.Run(context.Background(), ai.ToolCall{
 		CallID: "c3", Name: "stub_fail",
@@ -276,11 +279,11 @@ func TestRunValidation(t *testing.T) {
 			name = n
 		}
 		res := ex.Run(context.Background(), ai.ToolCall{CallID: "cv", Name: name, Arguments: args})
-		if !strings.HasPrefix(res.Output, "error:") {
-			t.Errorf("%s: output = %q, want an error report", label, res.Output)
+		if !strings.HasPrefix(res.Result.Output, "error:") {
+			t.Errorf("%s: output = %q, want an error report", label, res.Result.Output)
 		}
-		if res.CallID != "cv" {
-			t.Errorf("%s: CallID = %q, want cv", label, res.CallID)
+		if res.Result.CallID != "cv" {
+			t.Errorf("%s: CallID = %q, want cv", label, res.Result.CallID)
 		}
 	}
 	select {
@@ -295,7 +298,7 @@ func TestRunValidation(t *testing.T) {
 // never mutated.
 func TestDefinitionsInjectAsync(t *testing.T) {
 	stub := registerStub(t, "stub_defs", "", nil)
-	for _, def := range Definitions() {
+	for _, def := range DefinitionsForTenant("") {
 		if def.Name != "stub_defs" {
 			continue
 		}
@@ -343,11 +346,11 @@ func TestVisibilityAndTenantIsolation(t *testing.T) {
 	override.TenantID = "tenant-a"
 	Register(stubTool{def: override, out: "from-a-override", args: make(chan string, 2)})
 
-	if !slices.Contains(Names(), "iso_preinstalled") {
-		t.Error("preinstalled tool missing from Names()")
+	if !slices.Contains(NamesForTenant(""), "iso_preinstalled") {
+		t.Error("preinstalled tool missing from NamesForTenant(\"\")")
 	}
-	if slices.Contains(Names(), "iso_tenant_only") {
-		t.Error("tenant tool leaked into global Names()")
+	if slices.Contains(NamesForTenant(""), "iso_tenant_only") {
+		t.Error("tenant tool leaked into global NamesForTenant(\"\")")
 	}
 	if !slices.Contains(NamesForTenant("tenant-a"), "iso_tenant_only") {
 		t.Error("tenant-a cannot see its own tool")
@@ -361,16 +364,16 @@ func TestVisibilityAndTenantIsolation(t *testing.T) {
 	exA := NewExecutor(b, "tenant-a", "agA")
 	exB := NewExecutor(b, "tenant-b", "agB")
 
-	if got := exA.Run(context.Background(), ai.ToolCall{CallID: "1", Name: "iso_tenant_only", Arguments: `{"command":"x"}`}).Output; got != "from-a" {
+	if got := exA.Run(context.Background(), ai.ToolCall{CallID: "1", Name: "iso_tenant_only", Arguments: `{"command":"x"}`}).Result.Output; got != "from-a" {
 		t.Errorf("tenant-a own tool = %q, want %q", got, "from-a")
 	}
-	if got := exB.Run(context.Background(), ai.ToolCall{CallID: "2", Name: "iso_tenant_only", Arguments: `{"command":"x"}`}).Output; !strings.Contains(got, "unknown tool") {
+	if got := exB.Run(context.Background(), ai.ToolCall{CallID: "2", Name: "iso_tenant_only", Arguments: `{"command":"x"}`}).Result.Output; !strings.Contains(got, "unknown tool") {
 		t.Errorf("tenant-b calling tenant-a tool = %q, want unknown tool error", got)
 	}
-	if got := exA.Run(context.Background(), ai.ToolCall{CallID: "3", Name: "iso_preinstalled", Arguments: `{"command":"x"}`}).Output; got != "from-a-override" {
+	if got := exA.Run(context.Background(), ai.ToolCall{CallID: "3", Name: "iso_preinstalled", Arguments: `{"command":"x"}`}).Result.Output; got != "from-a-override" {
 		t.Errorf("tenant-a shadowed tool = %q, want %q", got, "from-a-override")
 	}
-	if got := exB.Run(context.Background(), ai.ToolCall{CallID: "4", Name: "iso_preinstalled", Arguments: `{"command":"x"}`}).Output; got != "from-pre" {
+	if got := exB.Run(context.Background(), ai.ToolCall{CallID: "4", Name: "iso_preinstalled", Arguments: `{"command":"x"}`}).Result.Output; got != "from-pre" {
 		t.Errorf("tenant-b preinstalled tool = %q, want %q", got, "from-pre")
 	}
 }
@@ -390,16 +393,34 @@ func TestEnabledFlag(t *testing.T) {
 	disableForC.Enabled = false
 	Register(stubTool{def: disableForC, out: "should-not-run", args: make(chan string, 1)})
 
-	if slices.Contains(Names(), "disabled_preinstalled") {
-		t.Error("disabled preinstalled tool appeared in Names()")
+	if slices.Contains(NamesForTenant(""), "disabled_preinstalled") {
+		t.Error("disabled preinstalled tool appeared in NamesForTenant(\"\")")
 	}
-	for _, def := range Definitions() {
+	for _, def := range DefinitionsForTenant("") {
 		if def.Name == "disabled_preinstalled" {
-			t.Error("disabled preinstalled tool appeared in Definitions()")
+			t.Error("disabled preinstalled tool appeared in DefinitionsForTenant(\"\")")
 		}
 	}
-	if def, ok := DefinitionOf("disabled_preinstalled"); !ok || def.Enabled || def.Visibility != VisibilityPreinstalled {
-		t.Errorf("DefinitionOf(disabled_preinstalled) = (%+v, %v), want preinstalled disabled", def, ok)
+	if _, ok := LookupForTenant("", "disabled_preinstalled"); ok {
+		t.Error("LookupForTenant returned true for disabled tool")
+	}
+	if _, ok := DefinitionForTenant("", "disabled_preinstalled"); ok {
+		t.Error("DefinitionForTenant returned true for disabled tool")
+	}
+	if _, ok := PermissionForTenant("", "disabled_preinstalled"); ok {
+		t.Error("PermissionForTenant returned true for disabled tool")
+	}
+	if _, ok := LookupForTenant("tenant-c", "shared_preinstalled"); ok {
+		t.Error("LookupForTenant returned true for tenant-disabled override")
+	}
+	if _, ok := DefinitionForTenant("tenant-c", "shared_preinstalled"); ok {
+		t.Error("DefinitionForTenant returned true for tenant-disabled override")
+	}
+	if _, ok := PermissionForTenant("tenant-c", "shared_preinstalled"); ok {
+		t.Error("PermissionForTenant returned true for tenant-disabled override")
+	}
+	if def, ok := DefinitionForTenant("tenant-d", "shared_preinstalled"); !ok || !def.Enabled {
+		t.Errorf("DefinitionForTenant(tenant-d, shared_preinstalled) = (%+v, %v), want enabled", def, ok)
 	}
 	if slices.Contains(NamesForTenant("tenant-c"), "shared_preinstalled") {
 		t.Error("tenant-c disabled override still appeared in NamesForTenant")
@@ -413,13 +434,13 @@ func TestEnabledFlag(t *testing.T) {
 	exC := NewExecutor(b, "tenant-c", "agC")
 	exD := NewExecutor(b, "tenant-d", "agD")
 
-	if got := exC.Run(context.Background(), ai.ToolCall{CallID: "1", Name: "disabled_preinstalled", Arguments: `{}`}).Output; !strings.Contains(got, "disabled") {
+	if got := exC.Run(context.Background(), ai.ToolCall{CallID: "1", Name: "disabled_preinstalled", Arguments: `{}`}).Result.Output; !strings.Contains(got, "disabled") {
 		t.Errorf("disabled preinstalled run = %q, want disabled error", got)
 	}
-	if got := exC.Run(context.Background(), ai.ToolCall{CallID: "2", Name: "shared_preinstalled", Arguments: `{"command":"x"}`}).Output; !strings.Contains(got, "disabled") {
+	if got := exC.Run(context.Background(), ai.ToolCall{CallID: "2", Name: "shared_preinstalled", Arguments: `{"command":"x"}`}).Result.Output; !strings.Contains(got, "disabled") {
 		t.Errorf("tenant-c disabled override run = %q, want disabled error", got)
 	}
-	if got := exD.Run(context.Background(), ai.ToolCall{CallID: "3", Name: "shared_preinstalled", Arguments: `{"command":"x"}`}).Output; got != "shared-ok" {
+	if got := exD.Run(context.Background(), ai.ToolCall{CallID: "3", Name: "shared_preinstalled", Arguments: `{"command":"x"}`}).Result.Output; got != "shared-ok" {
 		t.Errorf("tenant-d shared tool run = %q, want %q", got, "shared-ok")
 	}
 	select {

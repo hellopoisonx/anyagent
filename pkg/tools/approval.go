@@ -10,6 +10,10 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
 	"anyagent/pkg/ai"
@@ -17,19 +21,14 @@ import (
 	"anyagent/pkg/logs"
 )
 
-// Permission classifies a tool's side-effect tier for approval gating.
 type Permission string
 
 const (
-	// PermRead covers side-effect-free inspection tools (read, glob, grep, expand_tool_result).
-	PermRead Permission = "read"
-	// PermWrite covers filesystem/resource mutation tools (write, edit).
+	PermRead  Permission = "read"
 	PermWrite Permission = "write"
-	// PermExec covers arbitrary command execution and unclassified tools (bash, custom).
-	PermExec Permission = "exec"
+	PermExec  Permission = "exec"
 )
 
-// Valid reports whether p is a recognized Permission tier.
 func (p Permission) Valid() bool {
 	return p == PermRead || p == PermWrite || p == PermExec
 }
@@ -40,23 +39,16 @@ type Permissioner interface {
 	Permission() Permission
 }
 
-// ApprovalMode governs which tool calls execute automatically versus pause for
-// explicit user approval.
 type ApprovalMode string
 
 const (
-	// ApprovalYolo auto-approves all tools regardless of permission tier (default).
-	ApprovalYolo ApprovalMode = "yolo"
-	// ApprovalWrite auto-approves read-only and write tools; PermExec requires approval.
-	ApprovalWrite ApprovalMode = "write"
-	// ApprovalReadOnly auto-approves read-only tools; PermWrite and PermExec require approval.
+	ApprovalYolo     ApprovalMode = "yolo"
+	ApprovalWrite    ApprovalMode = "write"
 	ApprovalReadOnly ApprovalMode = "read_only"
-	// ApprovalAsk requires approval for every tool and remembers decisions when requested.
-	ApprovalAsk ApprovalMode = "ask"
+	ApprovalAsk      ApprovalMode = "ask"
 )
 
 var (
-	// ErrInvalidApprovalMode is returned when parsing an unknown ApprovalMode string.
 	ErrInvalidApprovalMode = errors.New("tools: invalid approval mode")
 	// ErrApprovalNotFound is returned when resolving an unknown or already-settled callID.
 	ErrApprovalNotFound = errors.New("tools: pending approval not found")
@@ -79,7 +71,6 @@ func ParseApprovalMode(raw string) (ApprovalMode, error) {
 	}
 }
 
-// AutoApproves reports whether m automatically approves tools of tier p without prompting.
 func (m ApprovalMode) AutoApproves(p Permission) bool {
 	switch m {
 	case "", ApprovalYolo:
@@ -96,13 +87,10 @@ func (m ApprovalMode) AutoApproves(p Permission) bool {
 }
 
 const (
-	// EventApprovalRequested is published when a tool call blocks awaiting user approval.
 	EventApprovalRequested bus.Type = "tools.approval_requested"
-	// EventApprovalResolved is published when a pending tool approval is approved or denied.
-	EventApprovalResolved bus.Type = "tools.approval_resolved"
+	EventApprovalResolved  bus.Type = "tools.approval_resolved"
 )
 
-// ApprovalRequest describes one tool invocation waiting on user approval.
 type ApprovalRequest struct {
 	CallID     string     `json:"callID"`
 	Name       string     `json:"name"`
@@ -111,14 +99,12 @@ type ApprovalRequest struct {
 	CreatedAt  time.Time  `json:"createdAt"`
 }
 
-// ApprovalDecision is the user's verdict for a pending ApprovalRequest.
 type ApprovalDecision struct {
 	Approved bool   `json:"approved"`
 	Remember bool   `json:"remember,omitempty"`
 	Reason   string `json:"reason,omitempty"`
 }
 
-// ApprovalResolution is the settled outcome of an ApprovalRequest.
 type ApprovalResolution struct {
 	CallID   string `json:"callID"`
 	Name     string `json:"name"`
@@ -136,7 +122,6 @@ type ApprovalObserver struct {
 
 type approvalObserverKey struct{}
 
-// WithApprovalObserver attaches obs to ctx for Executor.Run.
 func WithApprovalObserver(ctx context.Context, obs ApprovalObserver) context.Context {
 	return context.WithValue(ctx, approvalObserverKey{}, obs)
 }
@@ -150,11 +135,11 @@ func approvalObserverFrom(ctx context.Context) ApprovalObserver {
 }
 
 type pendingApproval struct {
-	req ApprovalRequest
-	ch  chan ApprovalDecision
+	req           ApprovalRequest
+	ch            chan ApprovalDecision
+	correlationID string
 }
 
-// ApprovalMode returns the executor's active approval mode.
 func (e *Executor) ApprovalMode() ApprovalMode {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -171,24 +156,38 @@ func (e *Executor) SetApprovalMode(mode ApprovalMode) error {
 	if err != nil {
 		return err
 	}
-	var autoResolved []ApprovalResolution
+	type correlatedResolution struct {
+		correlationID string
+		res           ApprovalResolution
+	}
+	var autoResolved []correlatedResolution
 	e.mu.Lock()
+	prev := e.mode
 	e.mode = parsed
 	for id, p := range e.pending {
 		if parsed.AutoApproves(p.req.Permission) {
 			delete(e.pending, id)
 			p.ch <- ApprovalDecision{Approved: true}
-			autoResolved = append(autoResolved, ApprovalResolution{
+			autoResolved = append(autoResolved, correlatedResolution{correlationID: p.correlationID, res: ApprovalResolution{
 				CallID:   p.req.CallID,
 				Name:     p.req.Name,
 				Approved: true,
-			})
+			}})
 		}
 	}
 	e.mu.Unlock()
 
-	for _, res := range autoResolved {
-		e.publishResolved(res)
+	if prev != parsed || len(autoResolved) > 0 {
+		logs.Info("tools: approval mode updated",
+			zap.String("tenant", e.tenantID),
+			zap.String("agent_id", e.agentID),
+			zap.String("from", string(prev)),
+			zap.String("to", string(parsed)),
+			zap.Int("auto_released", len(autoResolved)),
+		)
+	}
+	for _, item := range autoResolved {
+		e.publishResolved(item.correlationID, item.res)
 	}
 	return nil
 }
@@ -210,7 +209,6 @@ func (e *Executor) PendingApprovals() []ApprovalRequest {
 	return out
 }
 
-// RememberedTools returns a copy of session-remembered per-tool approval decisions.
 func (e *Executor) RememberedTools() map[string]bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -246,12 +244,11 @@ func (e *Executor) ResolveApproval(callID string, dec ApprovalDecision) (Approva
 		Remember: dec.Remember,
 		Reason:   dec.Reason,
 	}
-	e.publishResolved(res)
+	e.publishResolved(p.correlationID, res)
 	p.ch <- dec
 	return res, nil
 }
 
-// CancelApprovals denies and unblocks any pending approval requests (e.g. on session teardown).
 func (e *Executor) CancelApprovals(reason string) {
 	e.mu.Lock()
 	if len(e.pending) == 0 {
@@ -267,7 +264,7 @@ func (e *Executor) CancelApprovals(reason string) {
 
 	for _, p := range drained {
 		dec := ApprovalDecision{Approved: false, Reason: reason}
-		e.publishResolved(ApprovalResolution{
+		e.publishResolved(p.correlationID, ApprovalResolution{
 			CallID:   p.req.CallID,
 			Name:     p.req.Name,
 			Approved: false,
@@ -277,49 +274,112 @@ func (e *Executor) CancelApprovals(reason string) {
 	}
 }
 
-func (e *Executor) awaitApproval(ctx context.Context, call ai.ToolCall, perm Permission) error {
+type approvalStart uint8
+
+const (
+	approvalStartPending approvalStart = iota
+	approvalStartAutoMode
+	approvalStartRememberedAllow
+)
+
+func (e *Executor) beginApproval(ctx context.Context, call ai.ToolCall, perm Permission) (approvalStart, ApprovalMode, *pendingApproval, error) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+
 	mode := e.mode
 	if mode == "" {
 		mode = ApprovalYolo
 	}
 	if mode.AutoApproves(perm) {
-		e.mu.Unlock()
-		return nil
+		return approvalStartAutoMode, mode, nil, nil
 	}
 	if allowed, ok := e.remembered[call.Name]; ok {
-		e.mu.Unlock()
 		if allowed {
-			return nil
+			return approvalStartRememberedAllow, mode, nil, nil
 		}
-		return fmt.Errorf("tools: %s: execution denied by remembered policy", call.Name)
+		return 0, mode, nil, fmt.Errorf("tools: %s: execution denied by remembered policy", call.Name)
 	}
 	if err := ctx.Err(); err != nil {
-		e.mu.Unlock()
-		return err
+		return 0, mode, nil, err
 	}
 	callID := call.CallID
 	if callID == "" {
 		callID = newInvocationID()
 	}
 	if _, dup := e.pending[callID]; dup {
-		e.mu.Unlock()
-		return fmt.Errorf("tools: %s: duplicate pending approval %q", call.Name, callID)
+		return 0, mode, nil, fmt.Errorf("tools: %s: duplicate pending approval %q", call.Name, callID)
 	}
-	req := ApprovalRequest{
-		CallID:     callID,
-		Name:       call.Name,
-		Arguments:  call.Arguments,
-		Permission: perm,
-		CreatedAt:  time.Now().UTC(),
+	p := &pendingApproval{
+		req: ApprovalRequest{
+			CallID:     callID,
+			Name:       call.Name,
+			Arguments:  call.Arguments,
+			Permission: perm,
+			CreatedAt:  time.Now().UTC(),
+		},
+		ch:            make(chan ApprovalDecision, 1),
+		correlationID: bus.CorrelationIDFrom(ctx),
 	}
-	ch := make(chan ApprovalDecision, 1)
-	e.pending[callID] = &pendingApproval{req: req, ch: ch}
-	e.mu.Unlock()
+	e.pending[callID] = p
+	return approvalStartPending, mode, p, nil
+}
 
-	if _, err := bus.Publish(e.b, context.Background(), EventApprovalRequested, e.agentID, req); err != nil {
+func (e *Executor) awaitApproval(ctx context.Context, call ai.ToolCall, perm Permission) error {
+	start, mode, p, err := e.beginApproval(ctx, call, perm)
+	if err != nil {
+		return err
+	}
+	switch start {
+	case approvalStartAutoMode:
+		if perm != PermRead {
+			trace.SpanFromContext(ctx).SetAttributes(
+				attribute.String("anyagent.tool.approval_mode", string(mode)),
+				attribute.String("anyagent.tool.permission", string(perm)),
+				attribute.Bool("anyagent.tool.auto_approved", true),
+			)
+			logs.Info("tools: auto-approved",
+				logs.TraceField(ctx),
+				zap.String("tenant", e.tenantID),
+				zap.String("agent_id", e.agentID),
+				zap.String("tool", call.Name),
+				zap.String("call_id", call.CallID),
+				zap.String("permission", string(perm)),
+				zap.String("mode", string(mode)),
+			)
+		}
+		return nil
+	case approvalStartRememberedAllow:
+		trace.SpanFromContext(ctx).SetAttributes(
+			attribute.String("anyagent.tool.approval_mode", string(mode)),
+			attribute.String("anyagent.tool.permission", string(perm)),
+			attribute.Bool("anyagent.tool.auto_approved", true),
+			attribute.Bool("anyagent.tool.remembered", true),
+		)
+		logs.Info("tools: auto-approved via remembered rule",
+			logs.TraceField(ctx),
+			zap.String("tenant", e.tenantID),
+			zap.String("agent_id", e.agentID),
+			zap.String("tool", call.Name),
+			zap.String("call_id", call.CallID),
+			zap.String("permission", string(perm)),
+		)
+		return nil
+	}
+
+	req := p.req
+	ctx, span := otel.Tracer("anyagent/tools").Start(ctx, "tool.approval",
+		trace.WithAttributes(
+			attribute.String("gen_ai.tool.name", call.Name),
+			attribute.String("gen_ai.tool.call.id", req.CallID),
+			attribute.String("anyagent.tool.permission", string(perm)),
+			attribute.String("anyagent.agent_id", e.agentID),
+		),
+	)
+	defer span.End()
+
+	if _, err := bus.Publish(ctx, e.b, EventApprovalRequested, e.agentID, req); err != nil {
 		logs.Error("tools: approval request event not published",
-			zap.String("agent", e.agentID), zap.String("callID", callID), zap.Error(err))
+			logs.TraceField(ctx), zap.String("agent_id", e.agentID), zap.String("call_id", req.CallID), zap.Error(err))
 	}
 	obs := approvalObserverFrom(ctx)
 	if obs.OnRequested != nil {
@@ -327,7 +387,14 @@ func (e *Executor) awaitApproval(ctx context.Context, call ai.ToolCall, perm Per
 	}
 
 	select {
-	case dec := <-ch:
+	case dec := <-p.ch:
+		span.SetAttributes(
+			attribute.Bool("anyagent.approval.approved", dec.Approved),
+			attribute.Bool("anyagent.approval.remember", dec.Remember),
+		)
+		if dec.Reason != "" {
+			span.SetAttributes(attribute.String("anyagent.approval.reason", dec.Reason))
+		}
 		if obs.OnResolved != nil {
 			obs.OnResolved(ApprovalResolution{
 				CallID:   req.CallID,
@@ -338,30 +405,48 @@ func (e *Executor) awaitApproval(ctx context.Context, call ai.ToolCall, perm Per
 			})
 		}
 		if !dec.Approved {
+			err := fmt.Errorf("tools: %s: execution denied by user", call.Name)
 			if dec.Reason != "" {
-				return fmt.Errorf("tools: %s: execution denied: %s", call.Name, dec.Reason)
+				err = fmt.Errorf("tools: %s: execution denied: %s", call.Name, dec.Reason)
 			}
-			return fmt.Errorf("tools: %s: execution denied by user", call.Name)
+			span.SetStatus(codes.Error, err.Error())
+			return err
 		}
 		return nil
 	case <-ctx.Done():
 		e.mu.Lock()
-		_, unsettled := e.pending[callID]
-		delete(e.pending, callID)
+		_, unsettled := e.pending[req.CallID]
+		delete(e.pending, req.CallID)
 		e.mu.Unlock()
+		var res ApprovalResolution
 		if unsettled {
-			// No resolver can reach the request anymore: close its lifecycle.
-			e.publishResolved(ApprovalResolution{
+			res = ApprovalResolution{
 				CallID: req.CallID, Name: req.Name, Approved: false, Reason: "caller context canceled",
-			})
+			}
+			e.publishResolved(bus.CorrelationIDFrom(ctx), res)
+		} else {
+			dec := <-p.ch
+			res = ApprovalResolution{
+				CallID:   req.CallID,
+				Name:     req.Name,
+				Approved: dec.Approved,
+				Remember: dec.Remember,
+				Reason:   dec.Reason,
+			}
 		}
+		if obs.OnResolved != nil {
+			obs.OnResolved(res)
+		}
+		span.RecordError(ctx.Err())
+		span.SetStatus(codes.Error, ctx.Err().Error())
 		return ctx.Err()
 	}
 }
 
-func (e *Executor) publishResolved(res ApprovalResolution) {
-	if _, err := bus.Publish(e.b, context.Background(), EventApprovalResolved, e.agentID, res); err != nil {
+func (e *Executor) publishResolved(correlationID string, res ApprovalResolution) {
+	ctx := bus.WithCorrelationID(context.Background(), correlationID)
+	if _, err := bus.Publish(ctx, e.b, EventApprovalResolved, e.agentID, res); err != nil {
 		logs.Error("tools: approval resolved event not published",
-			zap.String("agent", e.agentID), zap.String("callID", res.CallID), zap.Error(err))
+			logs.TraceField(ctx), zap.String("agent_id", e.agentID), zap.String("call_id", res.CallID), zap.Error(err))
 	}
 }
