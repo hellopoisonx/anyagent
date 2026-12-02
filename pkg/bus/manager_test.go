@@ -13,6 +13,7 @@ func TestManagerCloseTenantSerializesConcurrentRecreate(t *testing.T) {
 	defer mgr.Close()
 
 	hookStarted := make(chan struct{})
+	var startOnce sync.Once
 	releaseHook := make(chan struct{})
 	var closeOrder []string
 	var mu sync.Mutex
@@ -21,7 +22,7 @@ func TestManagerCloseTenantSerializesConcurrentRecreate(t *testing.T) {
 		mu.Lock()
 		closeOrder = append(closeOrder, "close-start:"+tid)
 		mu.Unlock()
-		close(hookStarted)
+		startOnce.Do(func() { close(hookStarted) })
 		<-releaseHook
 		mu.Lock()
 		closeOrder = append(closeOrder, "close-end:"+tid)
